@@ -1,0 +1,248 @@
+---
+title: "Stat 139 Final Project EDA"
+author: "Kiran Bishop, Charlie Scheuermann, Christian Armaly"
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{xcolor}
+  - \usepackage{amsmath}
+output:
+  pdf_document:
+    fig_width: 5
+    fig_height: 3.5
+---
+
+**We used Claude to consolidate our data into one CSV file for analysis. The Kalshi data was taken from the public API, and the midterms and presidential election data was scraped from Wikipedia, the FEC, and The Downballot by Claude.**
+
+```{r}
+races<-read.csv("clean/races.csv")
+dim(races)
+```
+
+
+
+Our response variable is `forecast_error`, which is
+
+\[
+(\texttt{prob\_final} - \texttt{favorite\_won})^2
+\]
+
+which measures how far off Kalshi's final pre-election prediction was from the actual outcome of each race. 
+```{r}
+summary(races$forecast_error)
+```
+
+```{r}
+subset(
+  races,
+  is.na(forecast_error),
+  select = c(race_key, chamber, state, district, market_status, favorite_won)
+)
+```
+
+Ten Kalshi markets were still active when we collected the data. By November 17, Kalshi had settled CA-23 and NC-07 in favor of their pre-election favorites, Jay Obernolte and David Rouzer, respectively. We manually coded both outcomes as wins for the favorite and calculated their squared forecast errors using the original pre-election probabilities. Six other markets remained active as of November 17: Alaska Senate, Alaska at-large House, MN-01, NC-05, NC-10, and TN-04. The markets for LA-05 and LA-06 also remained active, with both races headed to December 12 runoffs. We excluded these eight unsettled markets from the forecast-error analysis, leaving 449 races.
+
+
+
+**Excluding the Active Markets from Analysis**
+
+```{r}
+settled <- races$race_key %in% c("H-CA-23", "H-NC-07")
+
+races$market_status[settled] <- "finalized"
+races$favorite_won[settled] <- 1L
+races$forecast_error[settled] <- (races$prob_final[settled] - 1)^2
+
+races_analysis <- subset(races, !is.na(forecast_error))
+```
+
+
+We also derive two variables: the absolute 2024 presidential margin in the district or state (a measure of how competitive the seat is on paper), and the log of pre-election trading volume, since volume ranges over four orders of magnitude.
+
+
+```{r}
+races_analysis$abs_pres_margin_2024 <- abs(races_analysis$pres_margin_2024)
+races_analysis$log_volume <- log(races_analysis$contract_volume_race)
+continuous_vars <- c("forecast_error", "prob_final", "market_uncertainty",
+                     "prob_30d", "prob_7d", "prob_1d",
+                     "contract_volume_race", "log_volume", "open_contract_race", 
+                     "price_vol_30d", "receipts_favorite", "receipts_opponent", 
+                     "fundraising_log_ratio", "pres_margin_2024", 
+                     "abs_pres_margin_2024", "vote_margin")
+
+continuous_summary <- data.frame()
+
+for (var in continuous_vars) {
+  x <- races_analysis[[var]]
+  
+  new_row <- data.frame(
+    Variable = var,
+    Missing = sum(is.na(x)),
+    Observed = sum(!is.na(x)),
+    Min = min(x, na.rm = TRUE),
+    Q1 = quantile(x, 0.25, na.rm = TRUE, names = FALSE),
+    Median = median(x, na.rm = TRUE),
+    Mean = mean(x, na.rm = TRUE),
+    Q3 = quantile(x, 0.75, na.rm = TRUE, names = FALSE),
+    Max = max(x, na.rm = TRUE),
+    SD = sd(x, na.rm = TRUE),
+    IQR = IQR(x, na.rm=TRUE)
+  )
+  
+  continuous_summary <- rbind(continuous_summary, new_row)
+}
+
+table_tex <- knitr::kable(continuous_summary, format = "latex", digits = 4)
+
+knitr::asis_output(paste0(
+  "\\noindent\\resizebox{\\linewidth}{!}{%\n",
+  paste(table_tex, collapse = "\n"),
+  "\n}\n"
+))
+```
+
+```{r}
+table(races_analysis$favorite_won, useNA = "always")
+table(races_analysis$chamber, useNA = "always")
+table(races_analysis$incumbency_status, useNA = "always")
+table(races_analysis$fav_party, useNA = "always")
+table(races_analysis$open_seat, useNA = "always")
+```
+
+
+
+Squared forecast error is bounded on $[0, 1]$ and extremely right-skewed: most races have error below 0.01, with a cluster of upsets above 0.25.
+
+
+```{r}
+library(ggplot2)
+
+ggplot(races_analysis, aes(x = forecast_error)) +
+  geom_histogram(bins = 40, fill = "cadetblue1", color = "white") +
+  labs(
+    title = "Distribution of squared forecast error",
+    x = "Squared forecast error",
+    y = "Number of races"
+  ) +
+  theme_minimal()
+```
+
+**Error vs. volume.** Each point is a race.
+
+```{r}
+ggplot(races_analysis, aes(x = contract_volume_race, y = forecast_error, color = chamber)) +
+  geom_point(alpha = 0.5) +
+  scale_x_log10(
+    breaks = c(1e3, 1e4, 1e5, 1e6, 1e7),
+    labels = c("1,000", "10,000", "100,000", "1M", "10M")
+  ) +
+  labs(
+    title = "Squared forecast error vs. trading volume",
+    x = "Pre-election trading volume (contracts, log scale)",
+    y = "Squared forecast error",
+    color = "Chamber"
+  ) +
+  theme_minimal()
+```
+
+**Trading volume.** On the raw scale, where each point is a race.
+
+```{r}
+ggplot(races_analysis, aes(x = contract_volume_race)) +
+  geom_histogram(bins = 30, fill = "cadetblue1", color = "white") +
+  labs(
+    title = "Distribution of pre-election trading volume (raw scale)",
+    x = "Pre-election trading volume (contracts)",
+    y = "Number of races"
+  ) +
+  theme_minimal()
+```
+
+On a log scale the same variable is roughly bell-shaped.
+
+```{r}
+ggplot(races_analysis, aes(x = contract_volume_race)) +
+  geom_histogram(bins = 30, fill = "cadetblue1", color = "white") +
+  scale_x_log10(
+    breaks = c(1e3, 1e4, 1e5, 1e6, 1e7),
+    labels = c("1,000", "10,000", "100,000", "1M", "10M")
+  ) +
+  labs(
+    title = "Distribution of pre-election trading volume",
+    x = "Pre-election trading volume (contracts, log scale)",
+    y = "Number of races"
+  ) +
+  theme_minimal()
+```
+
+**Calibration** If Kalshi prices were probabilities, favorites priced at $p$ would win a fraction $p$ of the time. Binning by `prob_final` shows the markets were well calibrated above 80 cents but overconfident below it.
+
+```{r}
+races_analysis$prob_bin <- cut(
+  races_analysis$prob_final,
+  breaks = c(0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1.0),
+  include.lowest = TRUE
+)
+
+calibration <- aggregate(
+  cbind(mean_prob = prob_final, win_rate = favorite_won) ~ prob_bin,
+  data = races_analysis, FUN = mean
+)
+calibration$n <- as.vector(table(races_analysis$prob_bin))
+print(calibration, digits = 3)
+```
+
+```{r}
+ggplot(calibration, aes(x = mean_prob, y = win_rate)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  geom_point(aes(size = n), color = "cadetblue4") +
+  geom_line(color = "cadetblue4") +
+  coord_cartesian(xlim = c(0.5, 1), ylim = c(0.3, 1)) +
+  labs(
+    title = "Calibration of Kalshi's final pre-election prices",
+    x = "Mean implied probability of favorite (bin)",
+    y = "Share of favorites who won",
+    size = "Races"
+  ) +
+  theme_minimal()
+```
+
+\newpage
+
+# Hypotheses
+
+Our research question is which race and market characteristics are associated with larger Kalshi forecast errors. We will test the following three hypotheses:
+
+1. **Chamber (H1).** After controlling for trading volume and market uncertainty, Senate and House forecast errors differ. $H_0: \beta_{\text{Senate}} = 0$ vs. $H_A: \beta_{\text{Senate}} \neq 0$ in the baseline model below; we will also test whether the volume effect differs by chamber with a `chamber:log_volume` interaction and an ESS $F$-test.
+2. **Fundraising (H2).** A fundraising advantage explains forecast error beyond what the market priced in. $H_0$: the coefficients on `fundraising_log_ratio`, `incumbency_status`, and `abs_pres_margin_2024` are jointly zero, tested with a nested $F$-test against the baseline.
+3. **Calibration (H3).** Kalshi's final price is an unbiased probability. In the linear probability model `favorite_won ~ prob_final`, $H_0: \beta_0 = 0 \text{ and } \beta_1 = 1$ vs. $H_A$: at least one differs, tested jointly with heteroscedasticity-consistent standard errors.
+
+## Baseline model
+
+To test H1 we will fit a multiple linear regression of squared forecast error on chamber, with log trading volume and market uncertainty as controls:
+
+\[
+\texttt{forecast\_error}_i = \beta_0 + \beta_1\, \texttt{Senate}_i + \beta_2 \log(\texttt{volume}_i) + \beta_3\, \texttt{market\_uncertainty}_i + \varepsilon_i
+\]
+
+```{r, eval=FALSE}
+baseline <- lm(forecast_error ~ chamber + log_volume + market_uncertainty,
+               data = races_analysis)
+```
+
+Because the response is bounded on $[0,1]$ and heavily right-skewed, we expect non-normal, heteroscedastic residuals, so we will report heteroscedasticity-consistent standard errors alongside the OLS ones and consider weighted least squares or a transformation of the response as sensitivity checks. For H2 we will add the fundraising, incumbency, and competitiveness terms and compare the two models with a nested $F$-test:
+
+```{r, eval=FALSE}
+expanded <- lm(forecast_error ~ chamber + log_volume + market_uncertainty +
+                 fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+               data = races_analysis)
+anova(baseline, expanded)
+```
+
+For H3 the baseline is the linear probability model:
+
+```{r, eval=FALSE}
+calibration_lm <- lm(favorite_won ~ prob_final, data = races_analysis)
+```
+
+with a joint test of $\beta_0 = 0, \beta_1 = 1$ using sandwich standard errors.
