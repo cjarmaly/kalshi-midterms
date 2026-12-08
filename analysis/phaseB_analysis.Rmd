@@ -1,0 +1,695 @@
+---
+title: "Final Project: Phase B Analysis"
+author: "Kiran Bishop, Charlie Scheuermann, Christian Armaly"
+date: "Forecast Accuracy in Kalshi's 2026 Congressional Markets"
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{xcolor}
+  - \usepackage{amsmath}
+  - \newenvironment{solution}{\color{blue}}{}
+output:
+  pdf_document:
+    fig_width: 5
+    fig_height: 3.5
+urlcolor: blue
+---
+
+```{r setup, include=FALSE}
+# this file lives in analysis/; paths are relative to the project root
+if (!file.exists("clean/races.csv")) knitr::opts_knit$set(root.dir = "..")
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+set.seed(139)
+library(sandwich)   # vcovHC, vcovCL  (Lecture 19)
+library(lmtest)     # coeftest, bptest
+library(car)        # linearHypothesis, vif, Anova
+library(MASS)       # rlm  (Lecture 20)
+library(lme4)       # lmer (Lecture 22)
+```
+
+\begin{small}
+\textit{This file carries out the analysis plan from the EDA milestone on the frozen dataset (git tag \texttt{v1-paper}). Each section answers one hypothesis from the EDA. Blue text is our interpretation of the output above it; those paragraphs are the raw material for the Methods and Results sections of the paper. The seed is fixed at 139 so the permutation, bootstrap, and cross-validation results reproduce.}
+\end{small}
+
+\clearpage
+
+### Data
+
+**a)** Load the frozen dataset, drop the markets that had not settled, and build the derived variables used throughout.
+
+```{r}
+races <- read.csv("clean/races.csv")
+colSums(is.na(races[, c("forecast_error", "vote_margin", "fundraising_log_ratio", "prob_30d")]))
+```
+
+```{r}
+# Unsettled markets have no outcome; keep the rest
+races_analysis <- subset(races, !is.na(forecast_error))
+nrow(races_analysis)
+
+# Derived variables
+races_analysis$abs_pres_margin_2024 <- abs(races_analysis$pres_margin_2024)
+races_analysis$log_volume           <- log(races_analysis$contract_volume_race)
+races_analysis$upset                <- 1L - races_analysis$favorite_won
+races_analysis$log_fe               <- log(races_analysis$forecast_error + 0.001)
+races_analysis$logit_p              <- qlogis(races_analysis$prob_final)
+
+# Factor the categoricals; favorite_incumbent is the most common level, so it is the ref
+races_analysis$chamber <- factor(races_analysis$chamber, levels = c("House", "Senate"))
+races_analysis$incumbency_status <- relevel(factor(races_analysis$incumbency_status),
+                                            ref = "favorite_incumbent")
+
+table(races_analysis$chamber, races_analysis$favorite_won)
+```
+
+\begin{solution}
+We analyze the 455 of 457 races whose Kalshi market had settled by the data freeze. The two excluded races are LA-05 and LA-06, which went to December 12 runoffs. The Kalshi re-pull settled the six markets that were still active at the EDA milestone, so unlike the EDA we do not hand-code any outcomes.
+
+Favorites won 431 of 455 races ($94.7\%$): 400 of 421 in the House and 31 of 34 in the Senate. The 24 upsets carry almost all of the variation in the response. The missing values are where we expect them: \texttt{vote\_margin} is missing for the 76 races Wikipedia has not posted counts for (mostly California), and \texttt{fundraising\_log\_ratio} is missing for the 49 races where the opponent never filed with the FEC.
+\end{solution}
+
+\clearpage
+
+### B1. Choosing the response
+
+**a)** Compare the three ways of looking at forecast error before fitting anything.
+
+```{r, fig.width = 10, fig.height = 3.5, out.width = "100%"}
+par(mfrow = c(1, 3))
+hist(races_analysis$forecast_error, breaks = 40, main = "forecast_error", xlab = "")
+hist(races_analysis$log_fe, breaks = 40, main = "log(forecast_error + 0.001)", xlab = "")
+barplot(table(races_analysis$upset), main = "upset (0/1)")
+```
+
+\begin{solution}
+The raw squared error is bounded on $[0, 1]$ and extremely right-skewed: the median is $0.0004$, the mean is $0.035$, and the 24 upsets sit above $0.25$. Taking logs spreads out the mass near zero, but it produces a bimodal shape, one mode for near-certain favorites who won and one for the upsets, so it will not give us normal residuals either. The binary upset indicator is the cleanest statement of "when was the market wrong," at the cost of discarding how wrong it was.
+
+We therefore use OLS on the raw squared error with heteroscedasticity-consistent standard errors as our primary analysis, and we treat the log-response and logistic models as checks on whether our conclusions depend on that choice (Section B6).
+\end{solution}
+
+\clearpage
+
+### B2. Baseline model (H1 liquidity, H2 chamber)
+
+**a)** Fit the baseline model from the EDA and report both OLS and sandwich standard errors.
+
+```{r}
+baseline <- lm(forecast_error ~ log_volume + chamber + market_uncertainty,
+               data = races_analysis)
+summary(baseline)
+```
+
+```{r}
+# Sandwich (HC) standard errors, as in Lecture 19
+coeftest(baseline, vcov = vcovHC(baseline, type = "HC"))
+```
+
+\begin{solution}
+The model explains about $36\%$ of the variance in squared error ($R^2 = 0.358$, adjusted $R^2 = 0.354$; $F = 83.8$ on 3 and 451 dofs, $p < 2.2 \times 10^{-16}$). Most of that comes from \texttt{market\_uncertainty}, which we include as a control in every model: a 55-cent favorite has a mechanically larger possible squared error than a 99-cent favorite, so without $p(1-p)$ in the model any predictor correlated with closeness would appear to "predict" error.
+
+The HC standard errors are smaller than the OLS ones for \texttt{log\_volume} ($0.0021$ vs.\ $0.0036$) and larger for \texttt{chamber} ($0.025$ vs.\ $0.022$), which is what we expect when the variance is not constant across the fitted range. We read the HC column as the honest one and report both in the paper.
+\end{solution}
+
+**b)** Check the regression assumptions.
+
+```{r, fig.width = 10, fig.height = 7, out.width = "100%"}
+par(mfrow = c(2, 2))
+plot(baseline)
+```
+
+```{r}
+bptest(baseline)
+```
+
+```{r}
+# Most influential points by Cook's distance
+cd <- cooks.distance(baseline)
+races_analysis[order(-cd)[1:8],
+               c("race_key", "fav_candidate", "prob_final", "favorite_won", "forecast_error")]
+```
+
+\begin{solution}
+The diagnostics show the violations we expected from a bounded, skewed response. The residuals vs.\ fitted plot has a downward band of near-zero errors with the upsets sitting far above it, so the errors are not centered on zero at every fitted value. The Q-Q plot has a fat right tail. The Breusch-Pagan test rejects constant variance ($BP = 11.1$ on 3 dofs, $p = 0.011$). The eight most influential points by Cook's distance are all upsets (SEN-MS, SEN-SC, TN-04, NC-06, IN-05, NC-14, NC-05, TX-09).
+
+None of this is fixable by dropping points, since the upsets are the phenomenon we are studying. Our response is to (i) report HC standard errors here, (ii) re-estimate under WLS, a robust M-estimator, and a state random-intercept model in Section B6, and (iii) check the same hypotheses on a log-transformed response and in a logistic model of the upset indicator.
+\end{solution}
+
+**c)** Test H1 formally with a $t$-test, and confirm it with a permutation test and a bootstrap confidence interval, neither of which needs the normality assumption.
+
+\begin{solution}
+Our hypotheses for H1 are
+$$H_0: \beta_{\text{log\_volume}} = 0 \quad \text{vs.} \quad H_A: \beta_{\text{log\_volume}} < 0$$
+at the $\alpha = 0.05$ level. Under $H_0$ the HC $t$-statistic is approximately $t_{451}$.
+\end{solution}
+
+```{r}
+obs_t <- coeftest(baseline, vcov = vcovHC(baseline, type = "HC"))["log_volume",
+                                                                  "t value"]
+
+# Permutation test: shuffle volume across races, refit, keep the HC t
+perm_t <- replicate(2000, {
+  d <- races_analysis
+  d$log_volume <- sample(d$log_volume)
+  m <- lm(forecast_error ~ log_volume + chamber + market_uncertainty, data = d)
+  coeftest(m, vcov = vcovHC(m, type = "HC"))["log_volume", "t value"]
+})
+c(observed_t = obs_t, permutation_p = mean(abs(perm_t) >= abs(obs_t)))
+```
+
+```{r}
+# Bootstrap CI: resample races with replacement, refit
+boot_coef <- replicate(2000, {
+  d <- races_analysis[sample(nrow(races_analysis), replace = TRUE), ]
+  coef(lm(forecast_error ~ log_volume + chamber + market_uncertainty,
+          data = d))["log_volume"]
+})
+quantile(boot_coef, c(0.025, 0.975))
+```
+
+```{r, fig.width = 6, fig.height = 4}
+hist(perm_t, breaks = 40, main = "Permutation distribution of t for log_volume", xlab = "t")
+abline(v = obs_t, col = "red", lwd = 2)
+```
+
+```{r}
+# Effect size in units we can talk about
+b <- coef(baseline)
+c(tenfold_volume = unname(b["log_volume"] * log(10)),
+  mean_error     = mean(races_analysis$forecast_error))
+```
+
+\begin{solution}
+The coefficient on log volume is $-0.0091$ (HC $t = -4.29$, $p = 2.2 \times 10^{-5}$), so we reject $H_0$. A tenfold increase in contracts traded is associated with a $0.021$ lower squared error, about $60\%$ of the mean error of $0.035$, holding chamber and market uncertainty fixed. The permutation test agrees: none of 2,000 permuted datasets produced a $|t|$ as large as the observed $4.29$ ($p < 0.0005$), and the observed statistic sits far outside the permutation distribution in the plot. The bootstrap $95\%$ CI for the coefficient, $(-0.0136, -0.0051)$, excludes zero.
+
+Thus we conclude that more heavily traded markets were more accurate, and that this conclusion does not depend on the normality or constant-variance assumptions.
+\end{solution}
+
+**d)** Test H2: does chamber matter after controlling for volume and uncertainty, and does the volume effect differ by chamber?
+
+\begin{solution}
+For the main effect, $H_0: \beta_{\text{Senate}} = 0$ vs.\ $H_A: \beta_{\text{Senate}} \neq 0$. For the interaction we compare the baseline to a model with a \texttt{log\_volume:chamber} term using an ESS $F$-test, $H_0: \beta_{\text{log\_volume:Senate}} = 0$, with $F \sim F_{1, 450}$ under $H_0$. Both at $\alpha = 0.05$.
+\end{solution}
+
+```{r}
+interaction_model <- lm(forecast_error ~ log_volume * chamber + market_uncertainty,
+                        data = races_analysis)
+anova(baseline, interaction_model)
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC"))
+```
+
+```{r, fig.width = 6, fig.height = 4}
+cols <- c(House = "salmon", Senate = "cadetblue4")
+plot(forecast_error ~ log_volume, data = races_analysis, col = cols[chamber],
+     pch = 16, cex = 0.7, xlab = "log(contracts traded)", ylab = "Squared forecast error")
+be <- coef(interaction_model); mu <- median(races_analysis$market_uncertainty)
+abline(be["(Intercept)"] + be["market_uncertainty"] * mu, be["log_volume"],
+       col = cols["House"], lwd = 2)
+abline(be["(Intercept)"] + be["chamberSenate"] + be["market_uncertainty"] * mu,
+       be["log_volume"] + be["log_volume:chamberSenate"], col = cols["Senate"], lwd = 2)
+legend("topright", legend = names(cols), col = cols, pch = 16, lwd = 2, cex = 0.8)
+```
+
+\begin{solution}
+The Senate indicator is $0.038$ (OLS $p = 0.080$; HC $t = 1.50$, $p = 0.134$). Senate races carry somewhat larger error at the same volume and uncertainty, but we fail to reject $H_0$ at the $5\%$ level, and with only 34 Senate races (three upsets) the interval is wide. The ESS $F$-test for the interaction gives $F = 0.37$ on 1 and 450 dofs ($p = 0.54$), so there is no evidence that the volume effect differs by chamber; the two fitted lines in the plot are nearly parallel.
+
+Thus we fail to reject $H_0$ for H2. Once the market's own uncertainty and liquidity are controlled for, House and Senate markets are not distinguishable in accuracy. The larger raw Senate errors in the EDA are mostly explained by Senate markets being priced closer to 50--50. We note that the Senate $p$-value moved from $0.063$ at the EDA milestone (449 races) to $0.13$ now (455 races) after six House markets settled, two of them upsets, so this result is fragile to a handful of races.
+\end{solution}
+
+\clearpage
+
+### B3. Expanded model (H3 fundraising, H4 competitiveness and incumbency)
+
+**a)** Add the fundraising, incumbency, and competitiveness terms and test them as a block.
+
+\begin{solution}
+We compare the baseline to the expanded model with a nested $F$-test on the same rows. Our hypotheses are
+$$H_0: \beta_{\text{fund}} = \beta_{\text{inc,1}} = \beta_{\text{inc,2}} = \beta_{\text{inc,3}} = \beta_{\text{pres}} = 0$$
+$$H_A: \text{at least one of these } \beta_j \neq 0$$
+at $\alpha = 0.05$, with $F \sim F_{5, 398}$ under $H_0$. Note that $n$ drops from 455 to 407 because 48 races lack an FEC record for the opponent.
+\end{solution}
+
+```{r}
+expanded <- lm(forecast_error ~ log_volume + chamber + market_uncertainty +
+                 fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+               data = races_analysis)
+nrow(model.frame(expanded))
+anova(update(baseline, data = model.frame(expanded)), expanded)
+```
+
+\begin{solution}
+The block test gives $F = 3.46$ on 5 and 398 dofs ($p = 0.0045$), so we reject $H_0$: the three added variables together explain variation in forecast error beyond volume, chamber, and uncertainty. We now ask which of them is doing the work.
+\end{solution}
+
+**b)** Individual terms with HC standard errors, a block test per term, and a collinearity check.
+
+```{r}
+coeftest(expanded, vcov = vcovHC(expanded, type = "HC"))
+```
+
+```{r}
+# Type II F-tests per term, with HC covariance; incumbency_status tested as one factor
+Anova(expanded, type = 2, white.adjust = "hc3")
+vif(expanded)
+```
+
+\begin{solution}
+\textbf{H3 (fundraising).} The coefficient on \texttt{fundraising\_log\_ratio} is $-0.0021$ (HC $t = -0.80$, $p = 0.43$; block $F = 0.59$, $p = 0.44$). We fail to reject $H_0$. A favorite who out-raises the opponent is not systematically easier or harder for the market to call. We read this as the market having already priced in the money, which is consistent with the efficient-markets view in the literature.
+
+\textbf{H4 (incumbency and competitiveness).} Incumbency status matters as a factor ($F = 4.49$ on 3 and 398 dofs, $p = 0.004$). Relative to races where the favorite is the incumbent, error is $0.038$ lower in open seats ($p = 0.001$) and $0.070$ lower when the opponent is the incumbent ($p = 0.001$). That last group is small (22 races where the market favored a challenger over a sitting member), and the market was right every time. Competitiveness also matters: each additional point of 2024 presidential margin is associated with $0.0006$ more squared error ($p = 0.001$). The sign is the opposite of what we hypothesized. Safer seats had larger errors, not smaller, which we discuss in Section B7.
+
+The generalized VIFs are all below $2.1$ after adjusting for degrees of freedom, so collinearity among the seat-safety measures is not driving these results.
+\end{solution}
+
+**c)** Diagnostics for the expanded model.
+
+```{r, fig.width = 10, fig.height = 7, out.width = "100%"}
+par(mfrow = c(2, 2))
+plot(expanded)
+```
+
+```{r}
+bptest(expanded)
+```
+
+\begin{solution}
+The residual plots look like the baseline's: the upsets are still the extreme points and the Q-Q plot still has a fat right tail. The Breusch-Pagan test no longer rejects ($BP = 12.9$ on 8 dofs, $p = 0.12$), so the added predictors absorb some of the variance pattern, but we keep reporting HC standard errors because the non-normality has not gone anywhere.
+\end{solution}
+
+**d)** Model comparison by adjusted $R^2$, AIC, BIC, and 10-fold cross-validation, plus a stepwise pass as a sanity check.
+
+```{r}
+full <- lm(forecast_error ~ log_volume * chamber + market_uncertainty +
+             fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+           data = races_analysis)
+dat_cc <- model.frame(full)      # common complete cases so the criteria are comparable
+
+models <- list(
+  baseline = lm(forecast_error ~ log_volume + chamber + market_uncertainty, data = dat_cc),
+  expanded = lm(formula(expanded), data = dat_cc),
+  full     = lm(formula(full), data = dat_cc))
+
+cv_mse <- function(form, data, k = 10) {
+  folds <- sample(rep(1:k, length.out = nrow(data)))
+  mean(sapply(1:k, function(j) {
+    fit <- lm(form, data = data[folds != j, ])
+    mean((data$forecast_error[folds == j] - predict(fit, data[folds == j, ]))^2)
+  }))
+}
+
+data.frame(model  = names(models),
+           adj_r2 = sapply(models, function(m) summary(m)$adj.r.squared),
+           AIC    = sapply(models, AIC),
+           BIC    = sapply(models, BIC),
+           cv_mse = sapply(models, function(m) cv_mse(formula(m), dat_cc)))
+```
+
+```{r}
+# Stepwise from the full model (Lecture 16); a sanity check, not the basis for inference
+step_model <- step(models$full, direction = "both", trace = 0)
+formula(step_model)
+```
+
+\begin{solution}
+All four criteria prefer the expanded model: it has the highest adjusted $R^2$ ($0.366$ vs.\ $0.347$), the lowest AIC ($-741.9$), the lowest BIC ($-701.8$), and the lowest cross-validated MSE ($0.00943$). Adding the chamber interaction makes every criterion slightly worse. Stepwise selection from the full model keeps volume, chamber, uncertainty, incumbency, and competitiveness and drops only \texttt{fundraising\_log\_ratio} and the interaction, which matches the hypothesis tests above. We carry the expanded model forward as our main specification.
+\end{solution}
+
+\clearpage
+
+### B4. Calibration (H5)
+
+**a)** Fit a logistic regression of the outcome on the logit of the market price.
+
+\begin{solution}
+If Kalshi prices were probabilities, then $P(\text{favorite wins} \mid p) = p$, which on the logit scale means
+$$\text{logit}\, P(\text{win}) = \beta_0 + \beta_1 \,\text{logit}(p), \qquad \beta_0 = 0,\ \beta_1 = 1.$$
+Our hypotheses are $H_0: \beta_0 = 0 \text{ and } \beta_1 = 1$ vs.\ $H_A:$ at least one differs, tested jointly with a Wald $\chi^2_2$ statistic at $\alpha = 0.05$. A slope above 1 means favorites at the top were under-priced and favorites near 50 cents were over-priced, which is the favorite--longshot shape.
+\end{solution}
+
+```{r}
+calib_glm <- glm(favorite_won ~ logit_p, family = binomial, data = races_analysis)
+summary(calib_glm)
+confint.default(calib_glm)
+```
+
+```{r}
+# Joint test of perfect calibration
+linearHypothesis(calib_glm, c("(Intercept) = 0", "logit_p = 1"))
+```
+
+```{r}
+# Does a quadratic term improve the fit? (curvature in calibration)
+calib_glm2 <- glm(favorite_won ~ logit_p + I(logit_p^2), family = binomial,
+                  data = races_analysis)
+anova(calib_glm, calib_glm2, test = "LRT")
+
+# Brier score = mean squared error of the price as a probability
+mean((races_analysis$prob_final - races_analysis$favorite_won)^2)
+```
+
+\begin{solution}
+The slope is $\hat{\beta}_1 = 1.80$ with a $95\%$ Wald CI of $(1.20, 2.40)$, which excludes 1, and the intercept is $-0.70$ ($p = 0.091$). The joint test rejects perfect calibration: $\chi^2 = 7.08$ on 2 dofs, $p = 0.029$. Thus we reject $H_0$ for H5.
+
+A slope of $1.8$ means the market's odds were too compressed toward even: on the logit scale a one-unit change in the market's log-odds corresponded to a $1.8$-unit change in the true log-odds. Favorites priced at 95 cents won essentially always, while favorites priced at 55--65 cents won less than half the time. Adding a quadratic term does not improve the fit (LRT $= 0.29$ on 1 dof, $p = 0.59$), so the mis-calibration is a uniform stretching of the odds rather than a bend at one end. The Brier score of $0.035$ is the same quantity as our mean squared forecast error, which ties this section back to the regressions.
+\end{solution}
+
+**b)** Visualize calibration with binned win rates, binomial confidence intervals, and the fitted logistic curve.
+
+```{r, fig.width = 6, fig.height = 4.5}
+races_analysis$prob_bin <- cut(races_analysis$prob_final,
+                               c(0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1), include.lowest = TRUE)
+calib <- aggregate(cbind(mean_prob = prob_final, win_rate = favorite_won) ~ prob_bin,
+                   data = races_analysis, FUN = mean)
+calib$n  <- as.vector(table(races_analysis$prob_bin))
+calib$se <- sqrt(calib$win_rate * (1 - calib$win_rate) / calib$n)
+calib
+
+p_grid <- seq(0.51, 0.999, length.out = 200)
+fit_grid <- predict(calib_glm, data.frame(logit_p = qlogis(p_grid)), type = "response")
+
+plot(win_rate ~ mean_prob, data = calib, xlim = c(0.5, 1), ylim = c(0.2, 1), pch = 16,
+     cex = 0.6 + 2 * calib$n / max(calib$n), col = "cadetblue4",
+     xlab = "Implied probability of favorite", ylab = "Share of favorites who won",
+     main = "Calibration of Kalshi's final prices")
+abline(0, 1, lty = 2, col = "gray50")
+lines(p_grid, fit_grid, col = "cadetblue4", lwd = 2)
+arrows(calib$mean_prob, pmax(0, calib$win_rate - 1.96 * calib$se),
+       calib$mean_prob, pmin(1, calib$win_rate + 1.96 * calib$se),
+       angle = 90, code = 3, length = 0.03, col = "gray40")
+```
+
+\begin{solution}
+The dashed line is perfect calibration and the solid curve is the fitted logistic model. The two lowest bins sit below the line: favorites priced at 50--60 cents won $38\%$ of the time ($n = 13$) and those at 60--70 cents won $56\%$ ($n = 16$), while every favorite priced above 90 cents won ($n = 360$). The binomial error bars on the low bins are wide because there are few contested races, which is why the joint test rejects only at $p = 0.03$ despite the visible gap.
+\end{solution}
+
+**c)** Does calibration differ by chamber, and does the slope move toward 1 as Election Day approaches?
+
+```{r}
+coeftest(glm(favorite_won ~ logit_p * chamber, family = binomial,
+             data = races_analysis))
+```
+
+```{r}
+# Slope of the calibration model using the price at each horizon.
+# The "favorite" in races.csv is defined by the FINAL price. Carrying that
+# contract back to an earlier horizon would use information a trader on that
+# date did not have (look-ahead), so at each horizon we re-define the favorite
+# as whichever contract was priced at or above 50 cents on that date. In a
+# two-way market the other contract is priced at 1 - p and wins when the
+# final favorite loses.
+horizon_calib <- function(v) {
+  d <- races_analysis[!is.na(races_analysis[[v]]), ]
+  p <- d[[v]]
+  y <- ifelse(p >= 0.5, d$favorite_won, 1 - d$favorite_won)   # horizon favorite won?
+  p <- ifelse(p >= 0.5, p, 1 - p)                              # horizon favorite's price
+  lp <- qlogis(pmin(pmax(p, 0.001), 0.999))
+  fit <- glm(y ~ lp, family = binomial)
+  c(intercept = unname(coef(fit)[1]), slope = unname(coef(fit)[2]),
+    n = nrow(d), flipped = sum(d[[v]] < 0.5))
+}
+round(sapply(c("prob_30d", "prob_7d", "prob_1d", "prob_final"), horizon_calib), 3)
+```
+
+```{r}
+# For comparison: the naive version that keeps the final favorite at every horizon
+naive_slope <- function(v) {
+  d <- races_analysis[!is.na(races_analysis[[v]]), ]
+  lp <- qlogis(pmin(pmax(d[[v]], 0.001), 0.999))
+  unname(coef(glm(favorite_won ~ lp, family = binomial, data = d))[2])
+}
+round(sapply(c("prob_30d", "prob_7d", "prob_1d", "prob_final"), naive_slope), 3)
+```
+
+\begin{solution}
+There is no evidence that calibration differs by chamber: the interaction with Senate is $-0.45$ ($z = -0.48$, $p = 0.63$).
+
+The horizon comparison needs care. Our favorite is the contract with the highest price at 6 pm on Election Day, and in 9 races that contract was trading below 50 cents 30 days out (7 races at 7 days, 3 at 1 day). Regressing \texttt{favorite\_won} on the 30-day price of the \emph{eventual} favorite therefore selects on future price movement: it keeps the contract that went on to win the price race and asks whether its earlier price was calibrated. That look-ahead is what produces the naive slopes of $1.00$, $1.43$, $1.81$, $1.80$, which look like a market drifting out of calibration. Once the favorite is defined by the price on each date, the slopes are $1.69$, $2.00$, $1.74$, $1.80$ with intercepts $-0.90$, $-1.16$, $-0.52$, $-0.70$. There is no trend. At every horizon the slope is above 1 and the intercept below 0, i.e.\ the market was under-confident in its favorites throughout the final month, by about the same amount. (For the squared error in Section B5 this choice does not matter, since $(p - y)^2 = ((1-p) - (1-y))^2$ in a two-way market, so B5 is unaffected.) We report the horizon-defined slopes in the paper.
+\end{solution}
+
+\clearpage
+
+### B5. Information arrival (H6)
+
+**a)** Compare the squared error at 30, 7, and 1 days out and at the final cutoff, within race.
+
+\begin{solution}
+Each race contributes four errors, so the comparisons are paired. For each consecutive pair of horizons, $H_0: \mu_{\text{diff}} = 0$ vs.\ $H_A: \mu_{\text{diff}} > 0$ (error falls as the election approaches), using a paired $t$-test at $\alpha = 0.05$. We use the 446 races with a price at all four horizons.
+\end{solution}
+
+```{r}
+hv <- c("forecast_error_30d", "forecast_error_7d", "forecast_error_1d", "forecast_error")
+ch <- races_analysis[complete.cases(races_analysis[, hv]), ]
+nrow(ch)
+colMeans(ch[, hv])
+
+tests <- list(
+  `30d vs 7d`   = t.test(ch$forecast_error_30d, ch$forecast_error_7d, paired = TRUE),
+  `7d vs 1d`    = t.test(ch$forecast_error_7d,  ch$forecast_error_1d, paired = TRUE),
+  `1d vs final` = t.test(ch$forecast_error_1d,  ch$forecast_error,    paired = TRUE))
+data.frame(mean_diff = sapply(tests, function(t) unname(t$estimate)),
+           t         = sapply(tests, function(t) unname(t$statistic)),
+           p         = sapply(tests, function(t) t$p.value))
+```
+
+```{r}
+# Bootstrap CI for the total improvement from 30 days out to the final price
+boot_diff <- replicate(2000, {
+  i <- sample(nrow(ch), replace = TRUE)
+  mean(ch$forecast_error_30d[i] - ch$forecast_error[i])
+})
+quantile(boot_diff, c(0.025, 0.975))
+```
+
+```{r, fig.width = 6, fig.height = 4}
+means <- colMeans(ch[, hv]); ses <- apply(ch[, hv], 2, sd) / sqrt(nrow(ch))
+plot(1:4, means, ylim = range(means - 2 * ses, means + 2 * ses), pch = 16, xaxt = "n",
+     xlab = "Horizon", ylab = "Mean squared error", main = "Forecast error by horizon",
+     col = "cadetblue4")
+axis(1, at = 1:4, labels = c("30 days", "7 days", "1 day", "Final"))
+arrows(1:4, means - 1.96 * ses, 1:4, means + 1.96 * ses, angle = 90, code = 3, length = 0.04)
+```
+
+\begin{solution}
+Mean squared error falls from $0.052$ at 30 days to $0.042$ at 7 days ($t = 5.00$, $p < 10^{-6}$), to $0.036$ at 1 day ($t = 5.00$, $p < 10^{-6}$), and then essentially stops: the move from midnight to 6 pm on Election Day is $0.0006$ ($t = 0.69$, $p = 0.49$). We reject $H_0$ for the first two steps and fail to reject for the last. The bootstrap $95\%$ CI for the total improvement from 30 days to the final price is $(0.011, 0.023)$, about a third of the 30-day error. Thus we conclude that the market got more accurate as Election Day approached, with almost all of the gain arriving in the final month before Election Day itself.
+\end{solution}
+
+**b)** The same comparison as a mixed model with a random intercept per race (Lecture 22).
+
+```{r}
+long <- data.frame(
+  race_key = rep(ch$race_key, 4),
+  horizon  = factor(rep(c("30d", "7d", "1d", "final"), each = nrow(ch)),
+                    levels = c("30d", "7d", "1d", "final")),
+  error    = c(ch$forecast_error_30d, ch$forecast_error_7d, ch$forecast_error_1d,
+               ch$forecast_error))
+mm_h <- lmer(error ~ horizon + (1 | race_key), data = long)
+summary(mm_h)$coefficients
+```
+
+\begin{solution}
+The mixed model treats the four errors per race as correlated through a race-level random intercept and reaches the same conclusion: relative to 30 days out, error is lower by $0.0097$ at 7 days ($t = -4.7$), $0.0163$ at 1 day ($t = -7.9$), and $0.0169$ at the final cutoff ($t = -8.2$). The 1-day and final coefficients are indistinguishable, matching the paired test.
+\end{solution}
+
+\clearpage
+
+### B6. Sensitivity to the estimation method
+
+The expanded model violates the constant-variance and normality assumptions. Here we re-estimate it five ways and check whether our conclusions for H1--H4 survive.
+
+**a)** Weighted least squares, with weights from an auxiliary regression of the log squared residuals on the fitted values.
+
+```{r}
+aux <- lm(log(resid(expanded)^2) ~ fitted(expanded))
+w   <- 1 / exp(fitted(aux))
+wls <- lm(formula(expanded), data = model.frame(expanded), weights = w)
+coeftest(wls)
+```
+
+\begin{solution}
+Under WLS every coefficient shrinks toward zero and only \texttt{market\_uncertainty} stays significant ($p = 0.007$). The weights down-weight the high-variance region where the upsets live, so WLS is essentially describing the near-certain races, where there is nothing to explain. We report it for completeness but do not treat it as the main model.
+\end{solution}
+
+**b)** Robust regression (Huber M-estimation, Lecture 20).
+
+```{r}
+rob <- rlm(formula(expanded), data = model.frame(expanded))
+coeftest(rob)
+```
+
+\begin{solution}
+The Huber fit keeps the signs and significance of volume ($z = -7.2$), the incumbency contrasts, and competitiveness ($z = 4.1$); fundraising stays null ($p = 0.40$). The coefficients are much smaller in magnitude because the M-estimator down-weights the upsets, which is the same caveat as WLS. The Senate coefficient becomes significant here ($z = 6.4$), which it is not under OLS with HC errors, so H2 is the one conclusion that depends on how much weight the upsets get.
+\end{solution}
+
+**c)** Cluster-robust standard errors by state, and a state random-intercept model.
+
+```{r}
+# Errors within a state may be correlated (statewide swings); cluster by state
+coeftest(expanded, vcov = vcovCL(expanded, cluster = ~ state))
+```
+
+```{r}
+mm_state <- lmer(forecast_error ~ log_volume + chamber + market_uncertainty +
+                   fundraising_log_ratio + incumbency_status + abs_pres_margin_2024 +
+                   (1 | state), data = races_analysis)
+summary(mm_state)$coefficients
+vc <- as.data.frame(VarCorr(mm_state)); vc$vcov[1] / sum(vc$vcov)   # ICC
+```
+
+\begin{solution}
+Clustering by state barely moves the standard errors (volume $p = 0.0006$, competitiveness $p = 0.004$, incumbency contrasts $p = 0.007$ and $0.036$). The random-intercept model gives an ICC of $0.064$, so about $6\%$ of the variance in forecast error is between states. That is small but not zero: North Carolina alone contributed four upsets. The fixed effects in the mixed model match OLS in sign and are similar in magnitude; competitiveness drops to $t = 1.45$ because the state intercepts absorb some of the 2024 presidential margin, which varies mostly between states.
+\end{solution}
+
+**d)** A log-transformed response, and a logistic model of the upset indicator.
+
+```{r, fig.width = 10, fig.height = 4, out.width = "100%"}
+logfe <- lm(log_fe ~ log_volume + chamber + market_uncertainty +
+              fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+            data = races_analysis)
+coeftest(logfe, vcov = vcovHC(logfe, type = "HC"))
+par(mfrow = c(1, 2)); plot(logfe, which = 1:2)
+```
+
+```{r}
+upset_glm <- glm(upset ~ log_volume + chamber + market_uncertainty +
+                   fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+                 family = binomial, data = races_analysis)
+summary(upset_glm)
+```
+
+\begin{solution}
+The log transformation does not rescue the residuals. The Q-Q plot is now bimodal rather than fat-tailed, and the sign of \texttt{log\_volume} flips to positive ($p = 0.006$). On the log scale the response is dominated by how close to zero the near-certain races are, and thinly traded 99-cent favorites have the smallest errors of all, so the transformation changes the question from "which races had big errors" to "which races had the tiniest errors." We do not use it.
+
+The logistic model of the upset indicator is cleaner. It agrees with OLS on incumbency (open seat OR $= 0.21$, $p = 0.049$; opponent-incumbent OR $= 0.06$, $p = 0.020$) and on fundraising (null, $p = 0.50$). Volume and competitiveness lose significance, but that is because \texttt{market\_uncertainty} dominates: its coefficient is $29.8$ on the logit scale, since an upset is essentially impossible when $p(1-p)$ is near zero. The model is close to separation on that variable, which inflates its standard error and absorbs the other predictors.
+\end{solution}
+
+**e)** Summary of the four hypothesis coefficients under all six methods.
+
+```{r}
+pick <- c("log_volume", "chamberSenate", "fundraising_log_ratio", "abs_pres_margin_2024")
+cell <- function(ct) sprintf("%.4f (p=%.3f)", ct[pick, 1], ct[pick, ncol(ct)])
+mm_ct <- summary(mm_state)$coefficients
+mm_ct <- cbind(mm_ct, p = 2 * pnorm(-abs(mm_ct[, "t value"])))
+sens <- rbind(
+  "OLS + HC SE"      = cell(coeftest(expanded, vcov = vcovHC(expanded, type = "HC"))),
+  "Cluster (state)"  = cell(coeftest(expanded,
+                                     vcov = vcovCL(expanded, cluster = ~ state))),
+  "WLS"              = cell(coeftest(wls)),
+  "Robust (Huber)"   = cell(coeftest(rob)),
+  "Mixed (state RI)" = cell(mm_ct),
+  "OLS on log error" = cell(coeftest(logfe, vcov = vcovHC(logfe, type = "HC"))),
+  "Logistic (upset)" = cell(coeftest(upset_glm)))
+colnames(sens) <- c("log_volume", "Senate", "fundraising", "abs_pres_margin")
+knitr::kable(sens)
+```
+
+\begin{solution}
+Reading across the table: the fundraising null result (H3) holds under every method. The volume effect (H1) is negative and significant under OLS, clustered, robust, and mixed estimation, loses significance under WLS, and flips under the log response for the reason above. The competitiveness effect (H4) is positive under every linear method and significant under four of them. The chamber effect (H2) is the least stable, significant only under the Huber fit. We therefore report H1, H3, and H4 as robust and H2 as inconclusive.
+\end{solution}
+
+\clearpage
+
+### B7. Vote margins: were the errors systematic?
+
+**a)** With vote margins now available for most races, ask whether the final price predicts the margin and whether the market's misses ran in one partisan direction.
+
+```{r}
+vm <- subset(races_analysis, !is.na(vote_margin) & fav_party %in% c("DEM", "REP"))
+nrow(vm)
+margin_lm <- lm(vote_margin ~ logit_p + fav_party, data = vm)
+coeftest(margin_lm, vcov = vcovHC(margin_lm, type = "HC"))
+```
+
+```{r}
+t.test(vote_margin ~ fav_party, data = vm)
+```
+
+```{r, fig.width = 6, fig.height = 4}
+plot(vote_margin ~ prob_final, data = vm, pch = 16, cex = 0.7,
+     col = ifelse(fav_party == "DEM", "steelblue", "firebrick"),
+     xlab = "Implied probability of favorite", ylab = "Favorite's two-party margin")
+abline(h = 0, lty = 2)
+legend("topleft", legend = c("Democratic favorite", "Republican favorite"),
+       col = c("steelblue", "firebrick"), pch = 16, cex = 0.8)
+```
+
+\begin{solution}
+The final price is strongly related to the margin: each unit of log-odds corresponds to $9.2$ more points of two-party margin for the favorite (HC $t = 20.8$). But holding the price fixed, Republican favorites finished $16.3$ points worse than Democratic favorites ($t = -12.6$, $p < 2 \times 10^{-16}$). The raw comparison is just as stark: Democratic favorites won by $34.1$ points on average, Republican favorites by $12.9$ ($t = 11.6$, $p < 2 \times 10^{-16}$).
+
+This is the signature of a wave year. The market's errors were not noise around a correct center; it systematically over-rated Republican favorites. All 24 upsets were Republican favorites losing. It also explains the counter-intuitive sign on competitiveness in B3: the safest-looking Republican seats by 2024 presidential margin were exactly the ones where a uniform swing toward Democrats produced the surprises.
+\end{solution}
+
+**b)** How close were the upsets?
+
+```{r}
+ups <- subset(vm, favorite_won == 0)
+summary(abs(ups$vote_margin))
+table(cut(abs(ups$vote_margin), c(0, 1, 2, 5, 10, 100)))
+```
+
+\begin{solution}
+Of the 23 upsets with a posted margin, the median was decided by $2.4$ points and seven by less than one point; only one (TX-09, by $15$ points) was a blowout. The two largest squared errors in the dataset, TN-04 (favorite at 97.8 cents) and NC-05 (84 cents), were decided by $0.2$ and $0.1$ points. So the market was not wildly wrong about these races. It had them as close to certain when they were in fact close to coin flips, which is the same compression of odds that the calibration slope of $1.8$ describes.
+\end{solution}
+
+\clearpage
+
+### Export figures for the paper
+
+```{r, results = "hide"}
+dir.create("figures", showWarnings = FALSE)
+
+pdf("figures/calibration.pdf", width = 6, height = 4.5)
+plot(win_rate ~ mean_prob, data = calib, xlim = c(0.5, 1), ylim = c(0.2, 1), pch = 16,
+     cex = 0.6 + 2 * calib$n / max(calib$n), col = "cadetblue4",
+     xlab = "Implied probability of favorite", ylab = "Share of favorites who won")
+abline(0, 1, lty = 2, col = "gray50"); lines(p_grid, fit_grid, col = "cadetblue4", lwd = 2)
+arrows(calib$mean_prob, pmax(0, calib$win_rate - 1.96 * calib$se), calib$mean_prob,
+       pmin(1, calib$win_rate + 1.96 * calib$se), angle = 90, code = 3, length = 0.03,
+       col = "gray40")
+dev.off()
+
+pdf("figures/horizon.pdf", width = 6, height = 4)
+plot(1:4, means, ylim = range(means - 2 * ses, means + 2 * ses), pch = 16, xaxt = "n",
+     xlab = "Horizon", ylab = "Mean squared error", col = "cadetblue4")
+axis(1, at = 1:4, labels = c("30 days", "7 days", "1 day", "Final"))
+arrows(1:4, means - 1.96 * ses, 1:4, means + 1.96 * ses, angle = 90, code = 3, length = 0.04)
+dev.off()
+
+pdf("figures/diagnostics_baseline.pdf", width = 7, height = 6)
+par(mfrow = c(2, 2)); plot(baseline); dev.off()
+pdf("figures/diagnostics_expanded.pdf", width = 7, height = 6)
+par(mfrow = c(2, 2)); plot(expanded); dev.off()
+pdf("figures/margin_vs_price.pdf", width = 6, height = 4)
+plot(vote_margin ~ prob_final, data = vm, pch = 16, cex = 0.7,
+     col = ifelse(fav_party == "DEM", "steelblue", "firebrick"),
+     xlab = "Implied probability of favorite", ylab = "Favorite's two-party margin")
+abline(h = 0, lty = 2); dev.off()
+list.files("figures")
+```
+
+### B8. Look-ahead checks (for the Limitations section)
+
+**a)** Does any predictor use information that was not public at the time of the price it is paired with?
+
+```{r}
+# FEC coverage window of the favorite's and the opponent's totals, among the
+# races in the expanded model
+fe <- races_analysis[!is.na(races_analysis$fundraising_log_ratio), ]
+table(favorite = fe$fav_cvg_end, opponent = fe$opp_cvg_end)
+```
+
+\begin{solution}
+Fundraising enters only the models of the \emph{final} price (B3, B6), never the 30-, 7-, or 1-day errors. Every favorite's total comes from the FEC pre-general report, which covers through October 14 and was due on October 22, so all of it was public by Election Day; a trader at 6 pm on November 3 could have known every dollar we use. It would have been look-ahead to regress the 30-day error (October 4) on these totals, because on October 4 the most recent public filing covered only through September 30 (and for many candidates only through June 30). We do not do that. The horizon analysis in B5 uses only prices and outcomes. \texttt{pres\_margin\_2024}, \texttt{incumbency\_status}, \texttt{open\_seat}, and \texttt{chamber} were fixed before the campaign; \texttt{contract\_volume}, \texttt{open\_contract}, and \texttt{price\_vol\_30d} are computed through the cutoff, not after it; \texttt{market\_uncertainty} is a function of the final price itself.
+
+Two remaining limitations to state in the paper. First, the reporting windows are not identical across a race: of the 407 matched pairs, 389 have both candidates' totals through October 14, but 12 opponents filed only a quarterly report through September 30, 2 filed through October 22, and 4 have stale totals from 2025 or mid-2026. In those 18 races \texttt{fundraising\_log\_ratio} slightly overstates the favorite's advantage. This is measurement error rather than look-ahead, and since fundraising is not significant in any specification ($p = 0.43$ in B3) it does not affect our conclusions. Second, the favorite itself is defined by the final price; B4(c) shows why that matters for horizon calibration and corrects for it, and B5 is invariant to it.
+\end{solution}
+
+### Verification
+
+```{r}
+R.version$version.string
+c(n_settled = nrow(races_analysis), n_upsets = sum(races_analysis$upset),
+  n_with_margin = sum(!is.na(races_analysis$vote_margin)), n_expanded = nobs(expanded))
+```
+
+\begin{solution}
+Knitted from the \texttt{v1-paper} data freeze with \texttt{set.seed(139)}. Every number quoted in the paper should be traceable to this file.
+\end{solution}
