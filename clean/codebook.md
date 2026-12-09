@@ -46,7 +46,7 @@ listed with reasons in `clean/dropped_rows.csv`.
 | `opp_prob_final` | opponent's contract price at the cutoff |
 | `prob_sum_final` | sum of all contract prices in the race at the cutoff (≈1 if the book is internally consistent; >1 = overround) |
 | `market_uncertainty` | `prob_final`·(1 − `prob_final`) |
-| `price_vol_30d` | SD of day-to-day changes in the favorite's daily close over Oct 4 – Nov 2 (days with trades only) |
+| `price_vol_30d` | SD of day-to-day changes in the favorite's daily close over Oct 4 – Nov 2 (days with trades only; candle rows are de-duplicated first, see build script) |
 | `contract_volume` | contracts traded in the favorite's market, pre-election |
 | `contract_volume_race` | pre-election contracts traded across all contracts in the race |
 | `dollar_volume_approx`, `dollar_volume_race_approx` | Σ (contracts × mean daily price) — approximate dollars committed on the YES side; Kalshi does not report dollar volume directly |
@@ -77,15 +77,17 @@ listed with reasons in `clean/dropped_rows.csv`.
 | `pres_harris_2024`, `pres_trump_2024`, `pres_margin_2024` | 2024 presidential vote shares and Harris-minus-Trump margin: by **district on the 2026 lines** (The Downballot) for House, statewide for Senate. Rounded to whole points in the Downballot file. |
 | `pres_margin_fav` | the same margin signed toward the favorite's party (positive = favorite's party carried the seat in 2024); blank for OTH favorites |
 
-## Results detail (from Wikipedia; see `clean/results_candidates.csv` for every candidate row)
+## Results detail (from Wikipedia; see `clean/results_candidates.csv` for one row per candidate)
+
+Fusion voting: in New York and Connecticut a candidate can run on several ballot lines (e.g. Republican and Conservative). Wikipedia lists each line separately; the build sums a candidate's votes and percentages across lines (`n_ballot_lines` in `results_candidates.csv`) and classifies them as DEM/REP if any line carries that label. 18 candidates in 14 races are affected.
 
 | column | description |
 |---|---|
 | `fav_pct_results`, `opp_pct_results`, `fav_votes`, `opp_votes` | shares and raw votes of the favorite's and opponent's party-class top candidate |
-| `results_total_votes`, `n_candidates_results` | table total and number of candidate rows parsed |
+| `results_total_votes`, `n_candidates_results` | table total and number of distinct candidates parsed (ballot lines collapsed) |
 | `winner_party_results`, `winner_candidate_results` | top vote-getter in the Wikipedia table |
 | `results_available` | TRUE if a general-election results table with votes was parsed |
-| `results_agree_with_kalshi` | TRUE if the Wikipedia winner's party matches the Kalshi settlement (all 158 available rows agree) |
+| `results_agree_with_kalshi` | TRUE if the Wikipedia winner's party matches the Kalshi settlement (all 386 available rows agree) |
 
 ## Known limitations to state in the paper
 - Alabama had no Senate market; Alaska Senate and nine House seats were unsettled at pull (Nov 14). DC's delegate seat was dropped.

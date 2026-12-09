@@ -42,8 +42,25 @@ last_at <- function(x, t, when) { i <- which(t <= when & !is.na(x)); if (length(
 # -------------------------------------------------------------------------------------
 events  <- read_csv("raw_kalshi/kalshi_events_raw.csv")
 markets <- read_csv("raw_kalshi/kalshi_markets_raw.csv", guess_max = 5000)
-daily   <- read_csv("raw_kalshi/kalshi_candles_daily_raw.csv")  %>% mutate(t = as_datetime(end_period_ts, tz = "UTC"))
-hourly  <- read_csv("raw_kalshi/kalshi_candles_hourly_raw.csv") %>% mutate(t = as_datetime(end_period_ts, tz = "UTC"))
+
+# The frozen candle files were written by appending a second pull to the first, so every candle appears twice
+# and the header row is repeated in the middle of the file. Read everything as text, drop embedded header rows
+# and exact duplicates, then convert types and check that (ticker, interval_min, end_period_ts) is unique.
+candle_num <- c("end_period_ts", "open", "high", "low", "close", "mean", "previous", "volume_fp", "open_interest_fp",
+                "yes_bid_open", "yes_bid_close", "yes_ask_open", "yes_ask_close")
+read_candles <- function(path) {
+  raw <- read_csv(path, col_types = cols(.default = "c"))
+  x <- raw %>% filter(ticker != "ticker") %>% distinct()
+  cat(sprintf("%s: %d rows read, %d embedded header rows and %d duplicate rows removed, %d candles kept\n",
+              basename(path), nrow(raw), sum(raw$ticker == "ticker"), nrow(raw) - sum(raw$ticker == "ticker") - nrow(x), nrow(x)))
+  x <- x %>% mutate(across(all_of(candle_num), as.numeric), interval_min = as.integer(interval_min),
+                    t = as_datetime(end_period_ts, tz = "UTC"))
+  n_dup_key <- sum(duplicated(x[, c("ticker", "interval_min", "end_period_ts")]))
+  if (n_dup_key > 0) stop(sprintf("%s: %d candles share a (ticker, interval_min, end_period_ts) key after dedup", basename(path), n_dup_key))
+  x
+}
+daily  <- read_candles("raw_kalshi/kalshi_candles_daily_raw.csv")
+hourly <- read_candles("raw_kalshi/kalshi_candles_hourly_raw.csv")
 
 daily_m <- daily %>% arrange(ticker, t) %>% group_by(ticker) %>% summarise(
   prob_1d  = last_at(close, t, T_1D),
@@ -168,6 +185,27 @@ cand <- res %>% filter(ok) %>%
          party = case_when(str_detect(party_raw, regex("^Democratic", ignore_case = TRUE)) ~ "DEM",
                            str_detect(party_raw, regex("^Republican", ignore_case = TRUE)) ~ "REP", TRUE ~ "OTH")) %>%
   select(race_key, chamber, state = st, caption, party, party_raw, candidate, votes, pct)
+
+# Fusion voting: in New York and Connecticut the same candidate can appear on several ballot lines (e.g. Republican
+# and Conservative, or Democratic and Working Families), and Wikipedia lists each line as its own row. Collapse to
+# one row per (race, candidate): sum votes and percentages across lines, and call the candidate Democratic or
+# Republican if ANY of their lines carries that major-party label.
+norm_name <- function(nm) {
+  x <- iconv(nm, from = "UTF-8", to = "ASCII//TRANSLIT"); x <- ifelse(is.na(x), nm, x)
+  str_squish(str_to_upper(str_replace_all(x, "[^A-Za-z ]", " ")))
+}
+cand_lines <- cand %>% mutate(candidate_norm = norm_name(candidate))
+cand <- cand_lines %>%
+  arrange(race_key, candidate_norm, party == "OTH", desc(votes)) %>%   # major-party line first, so its label/name lead
+  group_by(race_key, candidate_norm) %>% summarise(
+    chamber = first(chamber), state = first(state), caption = first(caption),
+    party = case_when(any(party == "DEM") ~ "DEM", any(party == "REP") ~ "REP", TRUE ~ "OTH"),
+    party_raw = paste(party_raw, collapse = " / "), candidate = first(candidate),
+    votes = sum(votes), pct = sum(pct), n_ballot_lines = n(), .groups = "drop") %>%
+  select(race_key, chamber, state, caption, party, party_raw, candidate, votes, pct, n_ballot_lines)
+n_fusion <- cand %>% filter(n_ballot_lines > 1)
+cat(sprintf("Results: %d candidates in %d races were listed on more than one ballot line and were collapsed\n",
+            nrow(n_fusion), n_distinct(n_fusion$race_key)))
 write_csv(cand, "clean/results_candidates.csv")
 
 res_race <- cand %>% group_by(race_key) %>% summarise(

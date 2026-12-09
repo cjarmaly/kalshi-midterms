@@ -58,8 +58,8 @@ Public trade API `https://api.elections.kalshi.com/trade-api/v2`, no key require
 |---|---|
 | `kalshi_events_raw.csv` | one row per race event with `race_key` (`H-NC-11`, `SEN-NC`, `SEN-OHS` = Ohio special), chamber, state, district, and `primary_event_for_race` (flags the party-based event when a race also has a named-candidate "(Person)" event) |
 | `kalshi_markets_raw.csv` | one row per contract (D, R, occasionally a third party): `result`, `status`, `volume_fp`, `open_interest_fp`, `last_price_dollars`, `close_time`, `yes_sub_title` (candidate), `rules_primary`, … as returned by `GET /markets/{ticker}` |
-| `kalshi_candles_daily_raw.csv` | one row per contract per day, Jul 1 – Nov 5 2026: open/high/low/close/mean, volume, open interest, yes-bid/ask. Daily candles end at midnight Eastern. `close` is blank on days with no trades. |
-| `kalshi_candles_hourly_raw.csv` | one row per contract per hour, Nov 2–3 ET, for an intraday pre-polls-close price on Election Day |
+| `kalshi_candles_daily_raw.csv` | one row per contract per day, Jul 1 – Nov 5 2026: open/high/low/close/mean, volume, open interest, yes-bid/ask. Daily candles end at midnight Eastern. `close` is blank on days with no trades. **The frozen file contains every candle twice plus a repeated header row** (the re-pull appended to the first pull); `build_dataset.R` removes embedded headers and exact duplicates and checks that `ticker`–`interval_min`–`end_period_ts` is unique before computing anything. |
+| `kalshi_candles_hourly_raw.csv` | one row per contract per hour, Nov 2–3 ET, for an intraday pre-polls-close price on Election Day. Same duplication as the daily file; handled the same way. |
 
 Notes: prices are dollars on a 0–1 contract = implied probability; volume is in contracts. Kalshi used three naming
 schemes for House races (`KXHOUSERACE-XX##-26`, `HOUSEXX#-26`, `KXHOUSEXX##-26`); the script keys all of them by
@@ -84,7 +84,7 @@ non-voting delegate seat and is dropped in cleaning.
 `results_2026_raw.csv`: every candidate/votes/% row from the Wikipedia pages for each state's 2026 House elections
 and each state's 2026 Senate election (plus the Ohio and Florida specials), labeled with `chamber`, `state`, the
 section headings (`h2`, `h3`, `h4`) and the table `caption` (e.g. "2026 Alabama's 1st congressional district
-election"), and the raw cells `c0`–`c7`. General-election tables are identified by caption in the build script.
+election"), and the raw cells `c0`–`c7`. General-election tables are identified by caption in the build script. Fusion ballot lines (NY, CT) are collapsed to one row per candidate before winners and margins are computed.
 Many districts had only an empty placeholder table on Nov 17; re-pull later for full coverage.
 
 ### 2024 presidential margins — `raw_pres2024/`

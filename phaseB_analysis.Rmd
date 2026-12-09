@@ -1,0 +1,424 @@
+---
+title: "Phase B — Analysis Scaffold"
+subtitle: "Forecast Accuracy in Kalshi's 2026 Congressional Markets"
+author: "Kiran Bishop, Charlie Scheuermann, Christian Armaly"
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{amsmath}
+output:
+  pdf_document:
+    number_sections: true
+    fig_width: 5.5
+    fig_height: 3.5
+---
+
+```{r setup, include=FALSE}
+# this file lives in analysis/; paths below are relative to the project root
+if (!file.exists("clean/races.csv")) knitr::opts_knit$set(root.dir = "..")
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, echo = TRUE)
+set.seed(139)
+library(ggplot2)
+library(sandwich)   # vcovHC  (Lecture 19)
+library(lmtest)     # coeftest, bptest
+library(car)        # linearHypothesis, vif
+library(MASS)       # rlm  (Lecture 20)
+library(lme4)       # lmer (Lecture 22)
+```
+
+# Data (same construction as the EDA)
+
+```{r data}
+races <- read.csv("clean/races.csv")
+
+# unsettled markets: keep whatever settled by the freeze, drop the rest
+races_analysis <- subset(races, !is.na(forecast_error))
+nrow(races_analysis)
+
+# derived variables used throughout
+races_analysis$abs_pres_margin_2024 <- abs(races_analysis$pres_margin_2024)
+races_analysis$log_volume           <- log(races_analysis$contract_volume_race)
+races_analysis$upset                <- 1L - races_analysis$favorite_won
+races_analysis$log_fe               <- log(races_analysis$forecast_error + 0.001)
+races_analysis$logit_p              <- qlogis(races_analysis$prob_final)
+races_analysis$chamber              <- factor(races_analysis$chamber, levels = c("House", "Senate"))
+races_analysis$incumbency_status    <- relevel(factor(races_analysis$incumbency_status), ref = "favorite_incumbent")
+
+table(races_analysis$chamber, races_analysis$favorite_won)
+```
+
+[One paragraph: N settled races used, how many upsets, and that the EDA's manual coding of late-settling markets is now unnecessary because the Kalshi re-pull settled them.]
+
+# B1. Choosing the response: three views of the same question
+
+We model forecast error three ways and check that conclusions agree:
+
+1. **Primary:** OLS on `forecast_error` with heteroscedasticity-consistent (sandwich) standard errors.
+2. **Secondary 1:** OLS on `log(forecast_error + 0.001)`.
+3. **Secondary 2:** logistic regression on `upset` (= 1 - `favorite_won`).
+
+```{r b1-response-shapes, fig.height=2.8}
+par(mfrow = c(1, 3))
+hist(races_analysis$forecast_error, breaks = 40, main = "forecast_error", xlab = "")
+hist(races_analysis$log_fe,         breaks = 40, main = "log(forecast_error + 0.001)", xlab = "")
+barplot(table(races_analysis$upset), main = "upset (0/1)")
+```
+
+[Two sentences: the raw response is bounded and right-skewed; the log spreads out the bulk near zero but creates a bimodal shape (near-zero errors vs. upsets); the binary view is the cleanest for "what predicts the market being wrong."]
+
+# B2. Baseline model and diagnostics (H1 liquidity, H2 chamber)
+
+## Fit
+
+```{r b2-baseline}
+baseline <- lm(forecast_error ~ log_volume + chamber + market_uncertainty, data = races_analysis)
+summary(baseline)
+coeftest(baseline, vcov = vcovHC(baseline, type = "HC"))
+```
+
+## Diagnostics
+
+```{r b2-diagnostics, fig.height=5.5}
+par(mfrow = c(2, 2)); plot(baseline)
+```
+
+```{r b2-bp-influence}
+bptest(baseline)                                   # Breusch–Pagan: H0 homoscedastic
+cd <- cooks.distance(baseline)
+races_analysis[order(-cd)[1:8], c("race_key", "fav_candidate", "prob_final", "favorite_won", "forecast_error")]
+```
+
+[Paragraph on what is violated — non-normal residuals (QQ tail), heteroscedasticity (BP p-value), the upsets as the high-Cook's-D points — and the remedies: HC SEs here, transformation and logistic in B1/B5, WLS/robust/mixed in B6. Note that `market_uncertainty` = p(1-p) controls for the mechanically larger error available to a 55 cents favorite than a 99 cents favorite.]
+
+## H1 — liquidity: t-test, permutation test, bootstrap CI
+
+```{r b2-h1-perm}
+obs_t <- coeftest(baseline, vcov = vcovHC(baseline, type = "HC"))["log_volume", "t value"]
+
+perm_t <- replicate(2000, {
+  d <- races_analysis
+  d$log_volume <- sample(d$log_volume)                         # break the volume–error link
+  m <- lm(forecast_error ~ log_volume + chamber + market_uncertainty, data = d)
+  coeftest(m, vcov = vcovHC(m, type = "HC"))["log_volume", "t value"]
+})
+perm_p <- mean(abs(perm_t) >= abs(obs_t))
+c(observed_t = obs_t, permutation_p = perm_p)
+```
+
+```{r b2-h1-boot}
+boot_coef <- replicate(2000, {
+  d <- races_analysis[sample(nrow(races_analysis), replace = TRUE), ]
+  coef(lm(forecast_error ~ log_volume + chamber + market_uncertainty, data = d))["log_volume"]
+})
+quantile(boot_coef, c(0.025, 0.975))
+```
+
+```{r b2-h1-permplot, fig.height=3}
+hist(perm_t, breaks = 40, main = "Permutation distribution of t for log_volume", xlab = "t")
+abline(v = obs_t, col = "red", lwd = 2)
+```
+
+```{r b2-h1-effect}
+# effect sizes in interpretable units (for the Results text)
+b <- coef(baseline)
+c(tenfold_volume_change_in_error = unname(b["log_volume"] * log(10)),
+  mean_error = mean(races_analysis$forecast_error),
+  senate_minus_house_at_same_volume_and_uncertainty = unname(b["chamberSenate"]))
+# predicted error for a typical House vs Senate race (median volume within chamber, median uncertainty)
+nd <- data.frame(chamber = factor(c("House", "Senate"), levels = c("House", "Senate")),
+                 log_volume = tapply(races_analysis$log_volume, races_analysis$chamber, median),
+                 market_uncertainty = median(races_analysis$market_uncertainty))
+cbind(nd, predicted_error = predict(baseline, nd))
+```
+
+[Decision for H1: sign, magnitude in units ("a tenfold increase in volume <=> 2.303 x beta change in squared error"), HC p-value, permutation p-value, bootstrap CI. State whether they agree.]
+
+## H2 — chamber: main effect and interaction (ESS F-test)
+
+```{r b2-h2}
+interaction_model <- lm(forecast_error ~ log_volume * chamber + market_uncertainty, data = races_analysis)
+anova(baseline, interaction_model)                                  # ESS F-test for the interaction
+coeftest(interaction_model, vcov = vcovHC(interaction_model, type = "HC"))
+```
+
+```{r b2-h2-plot, fig.height=3.5}
+ggplot(races_analysis, aes(x = log_volume, y = forecast_error, color = chamber)) +
+  geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(title = "Forecast error vs. log volume, by chamber", x = "log(contracts traded)", y = "Squared forecast error") +
+  theme_minimal()
+```
+
+[Decision for H2: Senate main effect with HC SE; whether the volume slope differs by chamber (F, p); caution that there are only ~33 Senate races.]
+
+# B3. Expanded model: fundraising and competitiveness (H3, H4)
+
+```{r b3-expanded}
+expanded <- lm(forecast_error ~ log_volume + chamber + market_uncertainty +
+                 fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+               data = races_analysis)
+nrow(model.frame(expanded))                                         # complete cases used
+anova(update(baseline, data = model.frame(expanded)), expanded)     # nested F on the same rows
+coeftest(expanded, vcov = vcovHC(expanded, type = "HC"))
+vif(expanded)
+Anova(expanded, type = 2, white.adjust = "hc3")   # block F-tests per term with HC covariance (incumbency_status as one factor)
+```
+
+```{r b3-diagnostics, fig.height=5.5}
+par(mfrow = c(2, 2)); plot(expanded)
+bptest(expanded)
+```
+
+[H3 decision: `fundraising_log_ratio` coefficient, sign, HC p. H4 decision: incumbency levels and `abs_pres_margin_2024`. Report the nested-F block test. Comment on VIFs: if `market_uncertainty`, `abs_pres_margin_2024`, and `fundraising_log_ratio` are collinear (all measure seat safety), say so. Note N drops to ~405 because 45 opponents have no FEC record.]
+
+## Model comparison (adjusted R^2, AIC, BIC, 10-fold CV)
+
+```{r b3-compare}
+full <- lm(forecast_error ~ log_volume * chamber + market_uncertainty +
+             fundraising_log_ratio + incumbency_status + abs_pres_margin_2024, data = races_analysis)
+dat_cc <- model.frame(full)                                         # common complete cases
+models <- list(
+  baseline = lm(forecast_error ~ log_volume + chamber + market_uncertainty, data = dat_cc),
+  expanded = lm(forecast_error ~ log_volume + chamber + market_uncertainty +
+                  fundraising_log_ratio + incumbency_status + abs_pres_margin_2024, data = dat_cc),
+  full     = lm(forecast_error ~ log_volume * chamber + market_uncertainty +
+                  fundraising_log_ratio + incumbency_status + abs_pres_margin_2024, data = dat_cc))
+
+cv_mse <- function(form, data, k = 10) {
+  folds <- sample(rep(1:k, length.out = nrow(data)))
+  mean(sapply(1:k, function(j) {
+    fit <- lm(form, data = data[folds != j, ])
+    mean((data$forecast_error[folds == j] - predict(fit, data[folds == j, ]))^2)
+  }))
+}
+comparison <- data.frame(
+  model  = names(models),
+  adj_r2 = sapply(models, function(m) summary(m)$adj.r.squared),
+  AIC    = sapply(models, AIC),
+  BIC    = sapply(models, BIC),
+  cv_mse = sapply(models, function(m) cv_mse(formula(m), dat_cc)))
+knitr::kable(comparison, digits = c(0, 3, 1, 1, 5), row.names = FALSE)
+```
+
+```{r b3-stepwise}
+# sequential selection as a sanity check on which terms survive (Lecture 16); not the basis for inference
+step_model <- step(models$full, direction = "both", trace = 0)
+formula(step_model)
+# sample size actually used by each model (differs because of FEC missingness)
+sapply(list(baseline = baseline, expanded = expanded, full = full), nobs)
+```
+
+[One sentence on which model the criteria prefer and whether they agree, and which terms stepwise keeps.]
+
+# B4. Calibration (H5) — logistic regression on the logit of the price
+
+Perfect calibration means $\text{logit}\,P(\text{favorite wins}) = \text{logit}(p)$, i.e. intercept 0 and slope 1.
+
+```{r b4-calibration}
+calib_glm <- glm(favorite_won ~ logit_p, family = binomial, data = races_analysis)
+summary(calib_glm)
+confint.default(calib_glm)                                           # Wald CIs; is 1 inside the slope CI?
+linearHypothesis(calib_glm, c("(Intercept) = 0", "logit_p = 1"))   # joint Wald test of perfect calibration
+exp(coef(calib_glm))                                                 # odds-ratio scale
+
+calib_glm2 <- glm(favorite_won ~ logit_p + I(logit_p^2), family = binomial, data = races_analysis)
+anova(calib_glm, calib_glm2, test = "LRT")                           # curvature = favorite–longshot shape?
+
+brier <- mean((races_analysis$prob_final - races_analysis$favorite_won)^2)
+brier
+```
+
+```{r b4-calibration-plot, fig.height=4}
+races_analysis$prob_bin <- cut(races_analysis$prob_final, c(0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1), include.lowest = TRUE)
+calib <- aggregate(cbind(mean_prob = prob_final, win_rate = favorite_won) ~ prob_bin, data = races_analysis, FUN = mean)
+calib$n  <- as.vector(table(races_analysis$prob_bin))
+calib$se <- sqrt(calib$win_rate * (1 - calib$win_rate) / calib$n)
+grid <- data.frame(logit_p = qlogis(seq(0.51, 0.999, length.out = 200)))
+grid$p   <- plogis(grid$logit_p)
+grid$fit <- predict(calib_glm, grid, type = "response")
+
+ggplot() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") +
+  geom_line(data = grid, aes(p, fit), color = "cadetblue4") +
+  geom_errorbar(data = calib, aes(x = mean_prob, ymin = pmax(0, win_rate - 1.96 * se), ymax = pmin(1, win_rate + 1.96 * se)), width = 0.01, color = "gray40") +
+  geom_point(data = calib, aes(mean_prob, win_rate, size = n), color = "cadetblue4") +
+  coord_cartesian(xlim = c(0.5, 1), ylim = c(0.2, 1)) +
+  labs(title = "Calibration of Kalshi's final prices", x = "Implied probability of favorite", y = "Share of favorites who won", size = "Races") +
+  theme_minimal()
+```
+
+## Calibration by chamber and by horizon
+
+```{r b4-by-chamber-horizon}
+coeftest(glm(favorite_won ~ logit_p * chamber, family = binomial, data = races_analysis))
+
+horizon_slopes <- sapply(c("prob_30d", "prob_7d", "prob_1d", "prob_final"), function(v) {
+  d <- races_analysis[!is.na(races_analysis[[v]]), ]
+  coef(glm(favorite_won ~ qlogis(pmin(pmax(d[[v]], 0.001), 0.999)), family = binomial, data = d))[2]
+})
+round(horizon_slopes, 3)
+```
+
+[H5 decision: slope estimate and CI; joint test p; whether the quadratic improves fit; Brier score. Interpret a slope > 1 as favorites priced too low at the top and too high at the bottom (favorite–longshot bias). Note whether the slope moves toward 1 as Election Day approaches — that links to H6.]
+
+# B5. Information arrival (H6) — error by horizon
+
+```{r b5-horizon}
+hv <- c("forecast_error_30d", "forecast_error_7d", "forecast_error_1d", "forecast_error")
+ch <- races_analysis[complete.cases(races_analysis[, hv]), ]
+nrow(ch)
+
+means <- colMeans(ch[, hv])
+tests <- list(
+  `30d vs 7d`   = t.test(ch$forecast_error_30d, ch$forecast_error_7d, paired = TRUE),
+  `7d vs 1d`    = t.test(ch$forecast_error_7d,  ch$forecast_error_1d, paired = TRUE),
+  `1d vs final` = t.test(ch$forecast_error_1d,  ch$forecast_error,    paired = TRUE))
+data.frame(comparison = names(tests),
+           mean_diff  = sapply(tests, function(t) unname(t$estimate)),
+           t          = sapply(tests, function(t) unname(t$statistic)),
+           p          = sapply(tests, function(t) t$p.value))
+
+# bootstrap CI for the 30d -> final improvement (no normality assumption)
+boot_diff <- replicate(2000, { i <- sample(nrow(ch), replace = TRUE); mean(ch$forecast_error_30d[i] - ch$forecast_error[i]) })
+quantile(boot_diff, c(0.025, 0.975))
+```
+
+```{r b5-horizon-mixed}
+# formal version: one error per race per horizon, random intercept for race (Lecture 22)
+long <- data.frame(
+  race_key = rep(ch$race_key, 4),
+  horizon  = factor(rep(c("30d", "7d", "1d", "final"), each = nrow(ch)), levels = c("30d", "7d", "1d", "final")),
+  error    = c(ch$forecast_error_30d, ch$forecast_error_7d, ch$forecast_error_1d, ch$forecast_error))
+mm_h <- lmer(error ~ horizon + (1 | race_key), data = long)
+summary(mm_h)$coefficients
+```
+
+```{r b5-horizon-plot, fig.height=3.2}
+hs <- data.frame(horizon = factor(c("30d", "7d", "1d", "final"), levels = c("30d", "7d", "1d", "final")),
+                 mean = means, se = apply(ch[, hv], 2, sd) / sqrt(nrow(ch)))
+ggplot(hs, aes(horizon, mean)) +
+  geom_pointrange(aes(ymin = mean - 1.96 * se, ymax = mean + 1.96 * se), color = "cadetblue4") +
+  labs(title = "Mean squared forecast error by horizon", x = "Days before Election Day", y = "Mean squared error") +
+  theme_minimal()
+```
+
+[H6 decision: does error fall monotonically; which steps are significant; bootstrap CI on the total improvement; mixed-model horizon coefficients agree?]
+
+# B6. Sensitivity: heteroscedasticity, heterogeneity, clustering
+
+```{r b6-wls}
+# WLS: model the variance as a function of fitted values, weight by its inverse
+aux  <- lm(log(resid(expanded)^2) ~ fitted(expanded))
+w    <- 1 / exp(fitted(aux))
+wls  <- lm(formula(expanded), data = model.frame(expanded), weights = w)
+coeftest(wls)
+```
+
+```{r b6-robust}
+rob <- rlm(formula(expanded), data = model.frame(expanded))     # Huber M-estimation
+coeftest(rob)
+```
+
+```{r b6-mixed}
+mm_state <- lmer(forecast_error ~ log_volume + chamber + market_uncertainty +
+                   fundraising_log_ratio + incumbency_status + abs_pres_margin_2024 + (1 | state),
+                 data = races_analysis)
+summary(mm_state)$coefficients
+vc <- as.data.frame(VarCorr(mm_state)); icc <- vc$vcov[1] / sum(vc$vcov); icc
+```
+
+```{r b6-logistic}
+upset_glm <- glm(upset ~ log_volume + chamber + market_uncertainty +
+                   fundraising_log_ratio + incumbency_status + abs_pres_margin_2024,
+                 family = binomial, data = races_analysis)
+summary(upset_glm)
+exp(cbind(OR = coef(upset_glm), confint.default(upset_glm)))
+```
+
+```{r b6-cluster}
+# cluster-robust SEs by state: the simplest answer to "errors within a state are correlated"
+coeftest(expanded, vcov = vcovCL(expanded, cluster = ~ state))
+```
+
+```{r b6-logresponse, fig.height=3}
+logfe <- lm(log_fe ~ log_volume + chamber + market_uncertainty +
+              fundraising_log_ratio + incumbency_status + abs_pres_margin_2024, data = races_analysis)
+coeftest(logfe, vcov = vcovHC(logfe, type = "HC"))
+par(mfrow = c(1, 2)); plot(logfe, which = 1:2)     # does the transformation fix the residual shape?
+```
+
+## Sensitivity table (one row per method, the four hypothesis coefficients)
+
+```{r b6-table}
+pick <- c("log_volume", "chamberSenate", "fundraising_log_ratio", "abs_pres_margin_2024")
+cell <- function(ct) { est <- ct[pick, 1]; p <- ct[pick, ncol(ct)]; sprintf("%.4f (p=%.3f)", est, p) }
+mm_ct <- summary(mm_state)$coefficients; mm_ct <- cbind(mm_ct, p = 2 * pnorm(-abs(mm_ct[, "t value"])))
+sens <- rbind(
+  "OLS + HC SE"      = cell(coeftest(expanded, vcov = vcovHC(expanded, type = "HC"))),
+  "WLS"              = cell(coeftest(wls)),
+  "Robust (Huber)"   = cell(coeftest(rob)),
+  "Mixed (state RI)" = cell(mm_ct),
+  "OLS on log error" = cell(coeftest(logfe, vcov = vcovHC(logfe, type = "HC"))),
+  "Logistic (upset)" = cell(coeftest(upset_glm)))
+colnames(sens) <- c("log_volume", "Senate", "fundraising_log_ratio", "abs_pres_margin_2024")
+knitr::kable(sens, caption = "Key coefficients under six estimation approaches (estimate, p-value)")
+```
+
+[Paragraph: which conclusions are stable across methods and which are not. ICC interpretation: share of error variance that is between-state. Note two things the table will show: (i) the log-error model can flip the sign of `log_volume`, because on the log scale the near-zero errors of thinly traded 99-cent favorites dominate; and (ii) the logistic model's `market_uncertainty` coefficient is enormous because upsets are essentially impossible when p(1-p) is tiny (near-separation) — that is a feature of the data, not a bug, but say so.]
+
+# B7. Vote margin as a second outcome (optional)
+
+```{r b7-margin}
+vm <- subset(races_analysis, !is.na(vote_margin))
+nrow(vm)
+# does the final price predict the margin, and is there a party-direction effect net of price?
+margin_lm <- lm(vote_margin ~ logit_p + fav_party, data = subset(vm, fav_party %in% c("DEM", "REP")))
+coeftest(margin_lm, vcov = vcovHC(margin_lm, type = "HC"))
+# raw comparison: did Republican favorites underperform Democratic favorites?
+t.test(vote_margin ~ fav_party, data = subset(vm, fav_party %in% c("DEM", "REP")))
+# how close were the upsets? (for the Discussion: "wrong" vs. "coin flips that landed the other way")
+ups <- subset(vm, favorite_won == 0)
+summary(abs(ups$vote_margin)); table(cut(abs(ups$vote_margin), c(0, 1, 2, 5, 10, 100)))
+```
+
+```{r b7-plot, fig.height=3.5}
+ggplot(vm, aes(prob_final, vote_margin, color = fav_party)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_point(alpha = 0.5) +
+  labs(title = "Favorite's two-party margin vs. final price", x = "Implied probability of favorite", y = "Two-party margin (pct points)", color = "Favorite's party") +
+  theme_minimal()
+```
+
+[Paragraph: does price predict margin; were errors concentrated among Republican favorites (a wave-year signature)? This is where "the market was wrong in one direction" vs. "the market was noisy" gets settled.]
+
+# Export figures for the paper
+
+```{r export-figures, results="hide"}
+dir.create("figures", showWarnings = FALSE)
+g_calib <- last_plot <- ggplot() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "gray50") +
+  geom_line(data = grid, aes(p, fit), color = "cadetblue4") +
+  geom_errorbar(data = calib, aes(x = mean_prob, ymin = pmax(0, win_rate - 1.96 * se), ymax = pmin(1, win_rate + 1.96 * se)), width = 0.01, color = "gray40") +
+  geom_point(data = calib, aes(mean_prob, win_rate, size = n), color = "cadetblue4") +
+  coord_cartesian(xlim = c(0.5, 1), ylim = c(0.2, 1)) +
+  labs(x = "Implied probability of favorite", y = "Share of favorites who won", size = "Races") + theme_minimal()
+ggsave("figures/calibration.pdf", g_calib, width = 5.5, height = 3.8)
+g_h <- ggplot(hs, aes(horizon, mean)) + geom_pointrange(aes(ymin = mean - 1.96 * se, ymax = mean + 1.96 * se), color = "cadetblue4") +
+  labs(x = "Days before Election Day", y = "Mean squared error") + theme_minimal()
+ggsave("figures/horizon.pdf", g_h, width = 5.5, height = 3.2)
+g_vol <- ggplot(races_analysis, aes(x = log_volume, y = forecast_error, color = chamber)) + geom_point(alpha = 0.4) +
+  geom_smooth(method = "lm", se = TRUE) + labs(x = "log(contracts traded)", y = "Squared forecast error") + theme_minimal()
+ggsave("figures/error_vs_volume.pdf", g_vol, width = 5.5, height = 3.5)
+pdf("figures/diagnostics_baseline.pdf", width = 7, height = 6); par(mfrow = c(2, 2)); plot(baseline); dev.off()
+pdf("figures/diagnostics_expanded.pdf", width = 7, height = 6); par(mfrow = c(2, 2)); plot(expanded); dev.off()
+list.files("figures")
+```
+
+# B8. Verification
+
+```{r b8-check}
+sessionInfo()$R.version$version.string
+c(n_settled = nrow(races_analysis), n_upsets = sum(races_analysis$upset), n_margin = sum(!is.na(races_analysis$vote_margin)))
+```
+
+[Record the seed (139), the data tag (v1-paper), and the date knitted. One person re-knits from a clean session and confirms every number quoted in the paper matches this output.]
