@@ -1,106 +1,70 @@
 # Forecast Accuracy in Kalshi's 2026 Congressional Markets
 
-STAT 139 final project — Charlie Scheuermann, Kiran Bishop, Christian Armaly
+STAT 139 final project, Fall 2026. Kiran Bishop, Charlie Scheuermann, Christian Armaly.
 
-Which race and market characteristics are associated with larger Kalshi forecast errors in the 2026
-U.S. House and Senate elections? Unit of analysis: one race, joined to its Kalshi market, FEC fundraising,
-vote margins, and 2024 presidential margins.
+Were Kalshi's prices for the 2026 U.S. House and Senate races calibrated probabilities, and which characteristics
+of a race or its market are associated with larger forecast errors? One row per race (457: 423 House, 34 Senate),
+joined to the race's Kalshi market, election result, FEC fundraising, and 2024 presidential margin.
 
 ## Layout
 
 ```
-kalshi_pull.py        pulls the raw Kalshi files (public API, no key)
-results_pull_v2.py    pulls the raw Wikipedia results file
-raw_kalshi/           Kalshi market data            (pulled 2026-11-14)
-raw_fec/              FEC campaign-finance files    (pulled 2026-11-14)
-raw_results/          Wikipedia election results    (pulled 2026-11-17)
-raw_pres2024/         2024 presidential results by district and by state
-analysis/
-  build_dataset.R     reads raw_*/ and writes clean/   <- the only place cleaning happens
-clean/
-  races.csv           ONE ROW PER RACE (457): the analysis dataset
-  codebook.md         definition of every column in races.csv
-  results_candidates.csv  parsed general-election candidate rows (long), for reference
-  dropped_rows.csv    every race dropped or left partly unmatched, with the reason
+data_pull.py          pulls the raw Kalshi and Wikipedia files (Python; no API key needed)
+build_dataset.R       reads data/raw/ and writes data/clean/      <- all cleaning and joining happens here
+analysis.Rmd          every analysis in the paper, in paper order
+data/raw/kalshi/      Kalshi events, contracts, daily and hourly price candles   (pulled Dec 8, 2026)
+data/raw/fec/         FEC candidate summary (weball26.txt) and Schedule E export (downloaded Nov 14, 2026)
+data/raw/results/     Wikipedia results tables, one labeled long file          (pulled Dec 8, 2026)
+data/raw/pres2024/    2024 presidential results by 2026 district (The Downballot) and by state
+data/clean/races.csv  the dataset (the build also writes results_candidates.csv and dropped_rows.csv)
+eda/                  the EDA milestone as submitted
+paper/                the paper
 ```
 
-Rules: `raw_*/` is read-only and never edited by hand. All cleaning and joins live in `analysis/build_dataset.R`,
-so anyone can regenerate `clean/` with
+## Reproducing
+
+**The dataset.** Clone the repository and, from its root, run
 
 ```
-Rscript analysis/build_dataset.R      # needs dplyr, readr, stringr, tidyr, purrr, lubridate
+Rscript build_dataset.R        # needs dplyr, readr, stringr, tidyr, purrr, lubridate
 ```
 
-Work on a branch and open a pull request for changes to shared scripts.
+It reads the committed raw files and writes `data/clean/races.csv`. The raw files are the frozen December 8 pull;
+`build_dataset.R` is the only place cleaning happens, so the dataset is fully determined by them.
 
-## The clean dataset — `clean/races.csv`
+**The analysis.** Knit `analysis.Rmd` from the repository root (seed 139 for every bootstrap and cross-validation step).
+It needs `ggplot2`, `gridExtra`, `sandwich`, `lmtest`, `car`, `MASS`, `lme4`, and `knitr`.
 
-457 races (423 House, 34 Senate) that had a Kalshi market. For each race the **favorite** is the contract with
-the highest price at 6:00 pm ET on Election Day (the last hour before any polls closed). Main columns:
+**The raw pull.** `python data_pull.py` re-pulls Kalshi and Wikipedia (`pip install requests pandas beautifulsoup4 lxml`).
+The FEC files and the 2024 presidential files are manual downloads from the links below. A fresh pull will not match
+the committed files: Wikipedia has posted more results, the FEC has newer reports, and Kalshi has settled more markets
+since the freeze.
 
-- outcomes: `favorite_won`, `vote_margin` (favorite's two-party margin), `forecast_error` = (`prob_final` − `favorite_won`)²
-- market: `prob_final`, `prob_1d/7d/30d`, `market_uncertainty`, `price_vol_30d`, `contract_volume`, `open_contract`, `bid_ask_spread_final`, `prob_sum_final`
-- money: `receipts_favorite`, `receipts_opponent`, `fundraising_log_ratio`, individual/PAC splits, independent expenditures for/against each side
-- race: `chamber`, `state`, `district`, `incumbency_status`, `open_seat`, `pres_margin_2024`, `pres_margin_fav`
+## The dataset: `data/clean/races.csv`
 
-Every column is defined in `clean/codebook.md`, including the exact cutoff times and how FEC names were matched.
-Current coverage: `favorite_won` for 447 races (10 still unsettled on Nov 14), `fundraising_log_ratio` for 408,
-`pres_margin_2024` for all, `vote_margin` for 165 (Wikipedia had not yet posted vote counts for the rest — re-run
-`results_pull_v2.py` and the build script later to fill it in). Sanity check: favorites won 95.7% of settled House
-races and 90.9% of Senate races, in line with Kalshi's own post-election tally.
+For each race the **favorite** is the contract with the highest price at 6:00 pm ET on Election Day, the last full
+hour before any polls closed. The response is `forecast_error = (prob_final - favorite_won)^2`, the Brier score of
+one race. Main columns:
 
-## Raw sources
+- outcomes: `favorite_won`, `forecast_error` (and `_30d`, `_7d`, `_1d`), `vote_margin` (favorite's two-party margin)
+- market: `prob_final`, `prob_30d/7d/1d`, `market_uncertainty`, `price_vol_30d`, `contract_volume_race`, `open_contract_race`
+- race: `chamber`, `state`, `district`, `incumbency_status`, `fundraising_log_ratio`, `pres_margin_2024`
 
-### Kalshi — `raw_kalshi/` (`kalshi_pull.py`)
-Public trade API `https://api.elections.kalshi.com/trade-api/v2`, no key required.
+Coverage: 455 of 457 markets settled (the two Louisiana runoffs were open at the freeze); `fundraising_log_ratio` for 408
+races (45 opponents never filed with the FEC); `vote_margin` for 381 (Wikipedia had not posted the rest). Every column is
+defined in the paper's codebook appendix; every dropped or partly matched race is listed with its reason in `data/clean/dropped_rows.csv` after a build.
 
-| file | contents |
-|---|---|
-| `kalshi_events_raw.csv` | one row per race event with `race_key` (`H-NC-11`, `SEN-NC`, `SEN-OHS` = Ohio special), chamber, state, district, and `primary_event_for_race` (flags the party-based event when a race also has a named-candidate "(Person)" event) |
-| `kalshi_markets_raw.csv` | one row per contract (D, R, occasionally a third party): `result`, `status`, `volume_fp`, `open_interest_fp`, `last_price_dollars`, `close_time`, `yes_sub_title` (candidate), `rules_primary`, … as returned by `GET /markets/{ticker}` |
-| `kalshi_candles_daily_raw.csv` | one row per contract per day, Jul 1 – Nov 5 2026: open/high/low/close/mean, volume, open interest, yes-bid/ask. Daily candles end at midnight Eastern. `close` is blank on days with no trades. **The frozen file contains every candle twice plus a repeated header row** (the re-pull appended to the first pull); `build_dataset.R` removes embedded headers and exact duplicates and checks that `ticker`–`interval_min`–`end_period_ts` is unique before computing anything. |
-| `kalshi_candles_hourly_raw.csv` | one row per contract per hour, Nov 2–3 ET, for an intraday pre-polls-close price on Election Day. Same duplication as the daily file; handled the same way. |
+## Sources
 
-Notes: prices are dollars on a 0–1 contract = implied probability; volume is in contracts. Kalshi used three naming
-schemes for House races (`KXHOUSERACE-XX##-26`, `HOUSEXX#-26`, `KXHOUSEXX##-26`); the script keys all of them by
-state + district. The event ticker `SENATELA-26` is actually Kentucky (Kalshi labeling error); Louisiana is
-`KXSENATELA-26NOV`. No Alabama Senate market exists. Alaska Senate was unsettled at pull time. `DC-AL` is a
-non-voting delegate seat and is dropped in cleaning.
+- Kalshi public trade API, `https://api.elections.kalshi.com/trade-api/v2`. Prices are dollars on a 0-1 contract,
+  volume is in contracts. No Alabama Senate market existed; the event `SENATELA-26` is actually Kentucky.
+- FEC bulk candidate summary, 2025-26 cycle: `https://www.fec.gov/files/bulk-downloads/2026/weball26.zip`
+  (column definitions: `https://www.fec.gov/campaign-finance-data/all-candidates-file-description/`).
+  Independent expenditures: Schedule E export from `https://www.fec.gov/data/independent-expenditures/`
+  (two-year period 2026, House + Senate).
+- Election results: each state's Wikipedia page for its 2026 House and Senate elections.
+- 2024 presidential results by congressional district on the 2026 lines: The Downballot
+  (`https://www.the-downballot.com/p/the-downballots-calculations-of-presidential`); statewide results for Senate races.
 
-### FEC — `raw_fec/`
-- `weball26.txt` — FEC bulk "Candidate summary" file, 2025–26 cycle
-  (`https://www.fec.gov/files/bulk-downloads/2026/weball26.zip`). Pipe-delimited, no header row; the 30 column
-  names are hard-coded in `build_dataset.R` and documented in the FEC
-  [all-candidates file description](https://www.fec.gov/campaign-finance-data/all-candidates-file-description/).
-  Key fields: `TTL_RECEIPTS`, `TTL_INDIV_CONTRIB`, `OTHER_POL_CMTE_CONTRIB` (PAC), `CAND_ICI` (I/C/O),
-  `CAND_OFFICE_ST`, `CAND_OFFICE_DISTRICT` (`00` = Senate and at-large House), `CVG_END_DT` (pre-general report,
-  through 2026-10-14). Minnesota Democrats are coded `DFL`.
-- `fec_independent_expenditures_2026.csv` — Schedule E export from
-  `https://www.fec.gov/data/independent-expenditures/` (two-year period 2026, processed data, House + Senate),
-  exported 2026-11-14. One row per expenditure with `candidate_id`, `support_oppose_indicator`,
-  `expenditure_amount`, `election_type` (`G2026` = general), `most_recent`, `memo_code`.
-
-### Election results — `raw_results/` (`results_pull_v2.py`)
-`results_2026_raw.csv`: every candidate/votes/% row from the Wikipedia pages for each state's 2026 House elections
-and each state's 2026 Senate election (plus the Ohio and Florida specials), labeled with `chamber`, `state`, the
-section headings (`h2`, `h3`, `h4`) and the table `caption` (e.g. "2026 Alabama's 1st congressional district
-election"), and the raw cells `c0`–`c7`. General-election tables are identified by caption in the build script. Fusion ballot lines (NY, CT) are collapsed to one row per candidate before winners and margins are computed.
-Many districts had only an empty placeholder table on Nov 17; re-pull later for full coverage.
-
-### 2024 presidential margins — `raw_pres2024/`
-- `downballot_pres2024_by_cd.csv` — The Downballot (formerly Daily Kos Elections), 2024 presidential results by
-  congressional district on the **2026 district lines**
-  ([sheet](https://docs.google.com/spreadsheets/d/1eZfaFI-c-PFOoKx1-zZA2MP0_dxRq_LVK0re3BOQqy0/edit?gid=620838163),
-  [methodology](https://www.the-downballot.com/p/the-downballots-calculations-of-presidential)). Whole-point
-  percentages; `Margin` = Democratic − Republican.
-- `pres2024_by_state.csv` — statewide 2024 Harris / Trump percentages for all 50 states + DC (one decimal), for the
-  Senate races; transcribed from the state results table at pollcheck.com/results/president/2024 and spot-checked
-  against certified results.
-
-## Reproducing the raw pull
-```
-pip install requests pandas lxml beautifulsoup4
-python kalshi_pull.py            # ~10 min; add --trades for per-trade data (large; needed for trade_count)
-python results_pull_v2.py        # ~2 min
-```
-FEC and presidential files are manual downloads from the links above.
+We used Claude (Anthropic) to help write the data pull and build scripts and to check code and interpretation.
+The models, tests, and writing are our own.

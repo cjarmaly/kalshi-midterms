@@ -1,0 +1,398 @@
+---
+title: "Forecast Accuracy in Kalshi's 2026 Congressional Markets: Analysis"
+author: "Kiran Bishop, Charlie Scheuermann, Christian Armaly"
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{amsmath}
+output:
+  pdf_document:
+    fig_width: 5.5
+    fig_height: 3.5
+---
+
+**Every analysis in the paper, in paper order. Reads `data/clean/races.csv` (built by `build_dataset.R`). Knit from the project root. We used Claude to help write and check the code in this file; the models, tests, and interpretation are our own.**
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE,
+                      fig.path = "figures/", dev = "png", dpi = 300)   # every figure is also saved to figures/
+set.seed(139)
+library(ggplot2)
+library(sandwich)   # vcovHC, vcovCL
+library(lmtest)     # coeftest, bptest
+library(car)        # linearHypothesis, Anova, vif
+library(MASS)       # rlm
+library(lme4)       # lmer
+library(gridExtra)
+```
+
+```{r}
+races <- read.csv("data/clean/races.csv")
+dim(races)
+table(races$market_status)
+```
+
+```{r}
+races_analysis <- subset(races, !is.na(forecast_error))
+
+races_analysis$abs_pres_margin_2024 <- abs(races_analysis$pres_margin_2024)
+races_analysis$log_volume           <- log(races_analysis$contract_volume_race)
+races_analysis$log_price_vol        <- log(races_analysis$price_vol_30d)
+races_analysis$logit_p              <- qlogis(races_analysis$prob_final)
+races_analysis$upset                <- 1L - races_analysis$favorite_won
+races_analysis$chamber              <- factor(races_analysis$chamber, levels = c("House", "Senate"))
+races_analysis$incumbency_status    <- relevel(factor(races_analysis$incumbency_status),
+                                               ref = "favorite_incumbent")
+
+nrow(races_analysis)
+table(races_analysis$chamber, races_analysis$favorite_won)
+```
+
+# Section 3: Exploratory data analysis
+
+## 3.1 Data quality
+
+```{r}
+vars <- c("forecast_error", "prob_final", "prob_30d", "prob_7d", "prob_1d", "market_uncertainty",
+          "contract_volume_race", "log_volume", "price_vol_30d", "fundraising_log_ratio",
+          "abs_pres_margin_2024", "vote_margin")
+summ <- do.call(rbind, lapply(vars, function(v) {
+  x <- races_analysis[[v]]
+  data.frame(Variable = v, Observed = sum(!is.na(x)), Min = min(x, na.rm = TRUE),
+             Q1 = quantile(x, .25, na.rm = TRUE, names = FALSE), Median = median(x, na.rm = TRUE),
+             Mean = mean(x, na.rm = TRUE), Q3 = quantile(x, .75, na.rm = TRUE, names = FALSE),
+             Max = max(x, na.rm = TRUE), SD = sd(x, na.rm = TRUE))
+}))
+knitr::kable(summ, digits = 4)
+```
+
+```{r}
+table(races_analysis$fav_party)
+table(races_analysis$incumbency_status)
+sum(races_analysis$prob_final > 0.9)
+```
+
+```{r}
+# missing values, and whether the favorite won in those races
+miss <- function(cond) c(n = sum(cond), favorite_won = sum(races_analysis$favorite_won[cond]))
+rbind(no_30d_price   = miss(is.na(races_analysis$prob_30d)),
+      no_fundraising = miss(is.na(races_analysis$fundraising_log_ratio)),
+      no_vote_margin = miss(is.na(races_analysis$vote_margin)))
+```
+
+## 3.2 The response
+
+```{r response, fig.width = 8, fig.height = 3.3}
+p1 <- ggplot(races_analysis, aes(prob_final)) +
+  geom_histogram(binwidth = 0.025, boundary = 0.5, fill = "lightblue", color = "white") +
+  labs(title = "Final Forecast Probability", x = "Market-Implied Probability", y = "Frequency") + theme_classic()
+p2 <- ggplot(races_analysis, aes(forecast_error)) +
+  geom_histogram(bins = 30, fill = "lightblue", color = "white") + scale_y_sqrt() +
+  labs(title = "Squared Forecast Error", x = "Squared Forecast Error", y = "Frequency (square root scale)") +
+  theme_classic()
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r}
+sum(races_analysis$forecast_error < 0.01)
+range(races_analysis$forecast_error[races_analysis$favorite_won == 0])
+```
+
+## 3.3 Trading volume
+
+```{r volume, fig.width = 8, fig.height = 3.3}
+p1 <- ggplot(races_analysis, aes(contract_volume_race)) +
+  geom_histogram(bins = 30, fill = "lightblue", color = "white") + scale_y_sqrt() +
+  labs(title = "Trading Volume", x = "Trading Volume", y = "Frequency (square root scale)") + theme_classic()
+p2 <- ggplot(races_analysis, aes(log_volume)) +
+  geom_histogram(bins = 30, fill = "lightblue", color = "white") +
+  labs(title = "Log Trading Volume", x = "Log Trading Volume", y = "Frequency") + theme_classic()
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r}
+# who is in each mode of the log-volume histogram
+races_analysis$vol_mode <- ifelse(races_analysis$log_volume > 10.5, "high", "low")
+sapply(split(races_analysis, races_analysis$vol_mode), function(d)
+  c(n = nrow(d), senate = sum(d$chamber == "Senate"), upsets = sum(d$upset), median_price = median(d$prob_final)))
+head(races_analysis[order(-races_analysis$contract_volume_race), c("race_key", "contract_volume_race")], 3)
+```
+
+```{r error_vs_volume, fig.width = 6, fig.height = 3.6}
+ggplot(races_analysis, aes(contract_volume_race, forecast_error, color = chamber)) +
+  geom_point(alpha = 0.6) +
+  scale_x_log10(breaks = c(1e3, 1e4, 1e5, 1e6, 1e7), labels = c("1,000", "10,000", "100,000", "1M", "10M")) +
+  labs(x = "Pre-election trading volume (contracts, log scale)", y = "Squared forecast error", color = "Chamber") +
+  theme_classic()
+```
+
+```{r}
+# raw vs. controlled association of volume with error
+cor(races_analysis$log_volume, races_analysis$forecast_error)
+cor(races_analysis$log_volume, races_analysis$market_uncertainty)
+coef(lm(forecast_error ~ log_volume, data = races_analysis))["log_volume"]
+coef(lm(forecast_error ~ log_volume + market_uncertainty, data = races_analysis))["log_volume"]
+```
+
+## 3.4 Price volatility
+
+```{r price_volatility, fig.width = 8, fig.height = 3.3}
+pv <- subset(races_analysis, !is.na(price_vol_30d))
+p1 <- ggplot(pv, aes(price_vol_30d)) +
+  geom_histogram(bins = 30, fill = "lightblue", color = "white") + scale_y_sqrt() +
+  labs(title = "Price Volatility", x = "30-day price volatility", y = "Frequency (square root scale)") + theme_classic()
+p2 <- ggplot(pv, aes(log_price_vol)) +
+  geom_histogram(bins = 30, fill = "lightblue", color = "white") +
+  labs(title = "Log Price Volatility", x = "Log 30-day price volatility", y = "Frequency") + theme_classic()
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r}
+mean(pv$price_vol_30d < 0.03)
+head(pv[order(-pv$price_vol_30d), c("race_key", "price_vol_30d", "prob_final", "contract_volume_race")], 3)
+cor(pv$log_price_vol, pv$log_volume)
+```
+
+# Section 4: Calibration
+
+## 4.1 Calibration statistics
+
+```{r}
+# Brier score and expected calibration error (20 bins of width 0.05 on [0, 1])
+brier <- function(p, y) mean((p - y)^2)
+ece   <- function(p, y, breaks = seq(0, 1, by = 0.05)) {
+  b   <- cut(p, breaks, include.lowest = TRUE)
+  tab <- data.frame(p = tapply(p, b, mean), y = tapply(y, b, mean), n = as.vector(table(b)))
+  tab <- tab[tab$n > 0, ]
+  sum(tab$n / length(p) * abs(tab$y - tab$p))
+}
+brier(races_analysis$prob_final, races_analysis$favorite_won)
+ece(races_analysis$prob_final, races_analysis$favorite_won)
+```
+
+```{r}
+races_analysis$prob_bin <- cut(races_analysis$prob_final, seq(0.5, 1, by = 0.05), include.lowest = TRUE)
+calib <- aggregate(cbind(mean_prob = prob_final, win_rate = favorite_won) ~ prob_bin,
+                   data = races_analysis, FUN = mean)
+calib$n <- as.vector(table(races_analysis$prob_bin))
+print(calib, digits = 3)
+```
+
+```{r calibration, fig.width = 5.5, fig.height = 3.8}
+calib$se <- sqrt(calib$win_rate * (1 - calib$win_rate) / calib$n)
+ggplot(calib, aes(mean_prob, win_rate)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  geom_errorbar(aes(ymin = pmax(0, win_rate - 1.96 * se), ymax = pmin(1, win_rate + 1.96 * se)),
+                width = 0.01, color = "gray40") +
+  geom_line(color = "cadetblue4") + geom_point(aes(size = n), color = "cadetblue4") +
+  coord_cartesian(xlim = c(0.5, 1), ylim = c(0, 1)) +
+  labs(x = "Mean implied probability of favorite (bin)", y = "Share of favorites who won", size = "Races") +
+  theme_classic()
+```
+
+## 4.2 Calibration over time
+
+```{r}
+# BS and ECE at each horizon, on the 446 races with every horizon
+hv <- c("prob_30d", "prob_7d", "prob_1d", "prob_final")
+ch <- races_analysis[complete.cases(races_analysis[, hv]), ]
+nrow(ch)
+over_time <- data.frame(horizon = c("30d", "7d", "1d", "final"),
+                        BS  = sapply(hv, function(v) brier(ch[[v]], ch$favorite_won)),
+                        ECE = sapply(hv, function(v) ece(ch[[v]], ch$favorite_won)))
+over_time
+```
+
+```{r calibration_over_time, fig.width = 8, fig.height = 3.3}
+over_time$horizon <- factor(over_time$horizon, levels = over_time$horizon)
+p1 <- ggplot(over_time, aes(horizon, BS, group = 1)) + geom_line() + geom_point() + theme_classic() +
+  labs(title = "Brier score by horizon", x = NULL)
+p2 <- ggplot(over_time, aes(horizon, ECE, group = 1)) + geom_line() + geom_point() + theme_classic() +
+  labs(title = "ECE by horizon", x = NULL)
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r}
+# bootstrap test that BS and ECE improve from 30 days out to the final price (one-sided; null centered at zero)
+B <- 5000
+d_obs <- c(ECE = ece(ch$prob_30d, ch$favorite_won) - ece(ch$prob_final, ch$favorite_won),
+           BS  = brier(ch$prob_30d, ch$favorite_won) - brier(ch$prob_final, ch$favorite_won))
+d_boot <- t(replicate(B, {
+  i <- sample(nrow(ch), replace = TRUE)
+  c(ECE = ece(ch$prob_30d[i], ch$favorite_won[i]) - ece(ch$prob_final[i], ch$favorite_won[i]),
+    BS  = brier(ch$prob_30d[i], ch$favorite_won[i]) - brier(ch$prob_final[i], ch$favorite_won[i]))
+}))
+d_obs
+p_boot <- colMeans(sweep(d_boot, 2, d_obs) >= d_obs)   # P(Delta_b - Delta_obs >= Delta_obs)
+p_boot
+```
+
+```{r}
+# paired t-tests, one error per race per horizon
+fe <- cbind(ch$prob_30d, ch$prob_7d, ch$prob_1d, ch$prob_final) - ch$favorite_won
+fe <- fe^2; colnames(fe) <- c("30d", "7d", "1d", "final")
+colMeans(fe)
+t.test(fe[, "30d"], fe[, "7d"],  paired = TRUE, alternative = "greater")$p.value
+t.test(fe[, "7d"],  fe[, "1d"],  paired = TRUE, alternative = "greater")$p.value
+t.test(fe[, "1d"],  fe[, "final"], paired = TRUE, alternative = "greater")$p.value
+```
+
+## 4.3 Perfect calibration
+
+```{r}
+# logistic calibration model; perfect calibration = intercept 0, slope 1
+calib_glm <- glm(favorite_won ~ logit_p, family = binomial, data = races_analysis)
+summary(calib_glm)$coefficients
+confint(calib_glm)
+```
+
+```{r}
+# LR test of H0: beta0 = 0, beta1 = 1 (null model = offset only, 2 df); Wald version for comparison
+null_glm <- glm(favorite_won ~ 0 + offset(logit_p), family = binomial, data = races_analysis)
+lr_stat <- deviance(null_glm) - deviance(calib_glm)
+c(LR = lr_stat, p = pchisq(lr_stat, df = 2, lower.tail = FALSE))
+linearHypothesis(calib_glm, c("(Intercept) = 0", "logit_p = 1"))   # Wald version, for comparison
+```
+
+```{r calibration_curve, fig.width = 5.5, fig.height = 3.8}
+grid <- data.frame(prob_final = seq(0.5, 0.999, length.out = 200))
+grid$logit_p <- qlogis(grid$prob_final)
+grid$fitted <- predict(calib_glm, grid, type = "response")
+ggplot() +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray50") +
+  geom_line(data = grid, aes(prob_final, fitted), color = "cadetblue4") +
+  geom_point(data = calib, aes(mean_prob, win_rate, size = n), color = "cadetblue4", alpha = 0.7) +
+  labs(x = "Final market-implied probability", y = "P(favorite wins)", size = "Races") + theme_classic()
+```
+
+```{r}
+# does the slope differ by chamber?
+coeftest(glm(favorite_won ~ logit_p * chamber, family = binomial, data = races_analysis))
+```
+
+# Section 5: Market activity and forecast accuracy
+
+## 5.1 Model
+
+```{r}
+# Section 5 model, on the 446 races with a 30-day volatility
+mod <- lm(forecast_error ~ log_volume + log_price_vol + market_uncertainty + abs_pres_margin_2024 +
+            chamber + incumbency_status, data = races_analysis)
+nobs(mod)
+summary(mod)
+```
+
+## 5.2 Diagnostics
+
+```{r diagnostics, fig.width = 8, fig.height = 3.8}
+par(mfrow = c(1, 2)); plot(mod, which = 1:2)
+```
+
+```{r}
+bptest(mod)
+```
+
+```{r}
+# curvature in the residual plot: floor at zero (negative fitted values) vs. missing quadratic terms
+sum(fitted(mod) < 0)
+mod_sq <- update(mod, . ~ . + I(log_volume^2) + I(market_uncertainty^2) + I(abs_pres_margin_2024^2))
+anova(mod, mod_sq)
+```
+
+```{r transformations, fig.width = 8, fig.height = 3.8}
+# transformations tried and not kept
+mod_log  <- update(mod, log(forecast_error) ~ .)
+mod_sqrt <- update(mod, sqrt(forecast_error) ~ .)
+par(mfrow = c(1, 2)); plot(mod_log, which = 2, main = "log response"); plot(mod_sqrt, which = 2, main = "sqrt response")
+```
+
+## 5.3 Inference with robust standard errors
+
+```{r}
+ct <- coeftest(mod, vcov = vcovHC(mod, type = "HC3"))
+ct
+```
+
+```{r}
+# effect of doubling volume, relative to the mean error
+c(doubling_effect = unname(coef(mod)["log_volume"] * log(2)), mean_error = mean(races_analysis$forecast_error))
+```
+
+## 5.4 Pairs bootstrap
+
+```{r}
+B <- 10000
+dat <- model.frame(mod)
+boot <- t(replicate(B, {
+  i <- sample(nrow(dat), replace = TRUE)
+  coef(lm(formula(mod), data = dat[i, ]))[c("log_volume", "log_price_vol")]
+}))
+```
+
+```{r bootstrap, fig.width = 8, fig.height = 3.3}
+par(mfrow = c(1, 2))
+hist(boot[, "log_volume"], breaks = 50, main = "beta_1 (log volume)", xlab = "")
+hist(boot[, "log_price_vol"], breaks = 50, main = "beta_2 (log price volatility)", xlab = "")
+```
+
+```{r}
+ci <- rbind(robust_SE = c(ct["log_volume", 1] + c(-1, 1) * 1.96 * ct["log_volume", 2],
+                          ct["log_price_vol", 1] + c(-1, 1) * 1.96 * ct["log_price_vol", 2]),
+            bootstrap = c(quantile(boot[, "log_volume"], c(.025, .975)),
+                          quantile(boot[, "log_price_vol"], c(.025, .975))))
+colnames(ci) <- c("beta1 lower", "beta1 upper", "beta2 lower", "beta2 upper")
+round(ci, 4)
+```
+
+## 5.5 Fundraising
+
+```{r}
+# add the fundraising ratio (48 races have none)
+mod_fund <- update(mod, . ~ . + fundraising_log_ratio)
+nobs(mod_fund)
+anova(update(mod, data = model.frame(mod_fund)), mod_fund)
+coeftest(mod_fund, vcov = vcovHC(mod_fund, type = "HC3"))["fundraising_log_ratio", ]
+```
+
+# Appendix: sensitivity of the Section 5 model
+
+```{r}
+# alternatives to OLS + robust SE, for the independence and variance assumptions
+# weighted least squares: variance modeled as a function of the fitted values
+aux <- lm(log(resid(mod)^2) ~ fitted(mod))
+wls <- lm(formula(mod), data = model.frame(mod), weights = 1 / exp(fitted(aux)))
+
+# Huber robust regression
+rob <- rlm(formula(mod), data = model.frame(mod))
+
+# cluster-robust standard errors by state
+cl <- coeftest(mod, vcov = vcovCL(mod, cluster = ~ state))
+
+# state random intercept
+mm <- lmer(forecast_error ~ log_volume + log_price_vol + market_uncertainty + abs_pres_margin_2024 +
+             chamber + incumbency_status + (1 | state), data = races_analysis)
+vc <- as.data.frame(VarCorr(mm)); icc <- vc$vcov[1] / sum(vc$vcov)
+icc
+```
+
+```{r}
+pick <- c("log_volume", "log_price_vol")
+cell <- function(ct) sprintf("%.4f (p = %.3f)", ct[pick, 1], ct[pick, ncol(ct)])
+mm_ct <- summary(mm)$coefficients
+mm_ct <- cbind(mm_ct, p = 2 * pnorm(-abs(mm_ct[, "t value"])))
+sens <- rbind("OLS + HC3 SE"     = cell(ct),
+              "Cluster by state" = cell(cl),
+              "WLS"              = cell(coeftest(wls)),
+              "Robust (Huber)"   = cell(coeftest(rob)),
+              "State random intercept" = cell(mm_ct))
+colnames(sens) <- c("log volume", "log price volatility")
+knitr::kable(sens)
+```
+
+# Reproducibility
+
+https://github.com/cjarmaly/kalshi-midterms. `Rscript build_dataset.R`, then knit this file. Seed 139.
+
+```{r}
+sessionInfo()
+```

@@ -1,0 +1,12 @@
+.DS_Store
+Claude outputs/
+.Rproj.user/
+*.Rproj
+*.Rhistory
+*.log
+*.aux
+*.out
+*.synctex.gz
+__pycache__/
+data/clean/results_candidates.csv
+data/clean/dropped_rows.csv
